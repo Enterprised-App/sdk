@@ -45,7 +45,7 @@
 		"wrangler": "4.170.0"
 	},
 	"bin": {
-		"enterprised": "./dist/bin/enterprised.js"
+		"enterprised": "dist/bin/enterprised.js"
 	},
 	"license": "Apache-2.0",
 	"repository": {
