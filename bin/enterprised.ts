@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// enterprised: the developer CLI.
+//   enterprised init                 add an enterprised/ folder (schema, functions, worker) to this app
+//   enterprised dev                  run it locally (wrangler dev), admin panel at http://localhost:8787/admin
+//   enterprised create <name>        create a project on Enterprised and print its URLs
+//   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
+// Needs ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent) for create and deploy.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app").replace(/\/$/, "");
+const DIR = "enterprised";
+const [, , cmd, arg] = process.argv;
+/** One ES module for the Workers runtime; cloudflare:* stays an import the runtime provides. */
+export const ESBUILD = ["--bundle", "--format=esm", "--platform=neutral", "--target=es2022", "--main-fields=module,main", "--conditions=workerd,worker,import", "--external:cloudflare:*", "--log-level=warning"];
+
+function die(message: string): never {
+	console.error(`enterprised: ${message}`);
+	process.exit(1);
+	throw new Error(message); // not reached
+}
+
+async function call(path: string, body: unknown) {
+	const token = process.env.ENTERPRISED_TOKEN;
+	if (!token) die("set ENTERPRISED_TOKEN first. Create one at https://app.enterprised.app/agent");
+	const res = await fetch(`${APP}/api/projects${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+	const out = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as Record<string, unknown>;
+	if (!res.ok) die(String(out.error ?? res.status));
+	return out;
+}
+
+const files: Record<string, string> = {
+	"schema.ts": `import { defineSchema, defineTable, v } from "enterprised-sdk";
+
+export default defineSchema({
+	tasks: defineTable({ text: v.string(), done: v.boolean() }),
+});
+`,
+	"functions.ts": `import { defineFunctions, v } from "enterprised-sdk";
+import schema from "./schema";
+
+const { query, mutation } = defineFunctions(schema);
+
+export const listTasks = query({ handler: (ctx) => ctx.db.query("tasks").order("desc").collect() });
+
+export const addTask = mutation({
+	args: { text: v.string() },
+	handler: (ctx, { text }) => ctx.db.insert("tasks", { text, done: false }),
+});
+`,
+	"worker.ts": `import { createProject } from "enterprised-sdk/server";
+import * as functions from "./functions";
+import schema from "./schema";
+
+const { Project, worker } = createProject({ schema, functions });
+export { Project };
+export default worker;
+`,
+	"wrangler.jsonc": `// For \`enterprised dev\` and bundling. On Enterprised the same bindings are set for you.
+{
+	"name": "my-enterprised-project",
+	"main": "worker.ts",
+	"compatibility_date": "2026-12-01",
+	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
+}
+`,
+};
+
+if (cmd === "init") {
+	if (existsSync(DIR)) die(`${DIR}/ already exists`);
+	mkdirSync(DIR);
+	for (const [name, content] of Object.entries(files)) writeFileSync(join(DIR, name), content);
+	writeFileSync(join(DIR, ".dev.vars"), `ADMIN_KEY=${randomBytes(18).toString("base64url")}\n`);
+	console.log(`Created ${DIR}/. Next: npm i enterprised-sdk wrangler, then npx enterprised dev`);
+	console.log(`Keep ${DIR}/.dev.vars out of git: it holds your local admin key.`);
+} else if (cmd === "dev") {
+	if (!existsSync(join(DIR, "wrangler.jsonc"))) die("run enterprised init first");
+	console.log(`Admin panel: http://localhost:8787/admin (key in ${DIR}/.dev.vars)`);
+	spawnSync("npx", ["wrangler", "dev", "-c", join(DIR, "wrangler.jsonc")], { stdio: "inherit" });
+} else if (cmd === "create") {
+	if (!arg) die("give the project a name: enterprised create my-app");
+	const p = await call("", { name: arg });
+	console.log(`Created ${p.slug}\n  API:       ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}\nDeploy your functions with: npx enterprised deploy ${p.slug}`);
+} else if (cmd === "deploy") {
+	if (!arg) die("say which project: enterprised deploy <project>");
+	if (!existsSync(join(DIR, "wrangler.jsonc"))) die("run enterprised init first");
+	const out = join(".enterprised", "build", "worker.js");
+	const built = spawnSync("npx", ["esbuild", join(DIR, "worker.ts"), ...ESBUILD, `--outfile=${out}`], { stdio: ["ignore", "ignore", "inherit"] });
+	if (built.status !== 0) die("the build failed (see above)");
+	const modules = [{ name: "worker.js", content: readFileSync(out, "utf8") }];
+	const main = "worker.js";
+	const p = await call(`/${encodeURIComponent(arg)}/deploy`, { main, modules });
+	console.log(`Deployed ${arg}\n  API:       ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}`);
+} else {
+	console.log("Usage: enterprised <init | dev | create <name> | deploy <project>>");
+	if (cmd) process.exit(1);
+}

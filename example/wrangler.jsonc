@@ -1,0 +1,8 @@
+{
+	"$schema": "../node_modules/wrangler/config-schema.json",
+	"name": "enterprised-sdk-example",
+	"main": "worker.ts",
+	"compatibility_date": "2026-12-01",
+	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
+}

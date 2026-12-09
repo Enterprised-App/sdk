@@ -1,0 +1,8 @@
+// Only used to bundle the stock runtime: npm run build:runtime
+{
+	"name": "enterprised-project-runtime",
+	"main": "project.ts",
+	"compatibility_date": "2026-12-01",
+	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
+}

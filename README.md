@@ -1,0 +1,62 @@
+# enterprised-sdk
+
+Use Enterprised as the backend for any app: your own tables, server functions, live queries and a generated dashboard,
+hosted on Enterprised's Cloudflare compute.
+
+There are two ways in.
+
+## 1. You use agents, you don't write code
+
+Connect your agent to Enterprised's MCP server (token at https://app.enterprised.app/agent), then ask it for a backend:
+
+> "Make me a backend to track leads: name, phone, budget and status. Add the three enquiries from this email."
+
+The agent uses `create_project`, `define_table` and `add_document`. Open the dashboard from
+https://app.enterprised.app/projects to see and edit the data, or add tables from the dashboard's **New table** page.
+Apps read the data at `https://app.enterprised.app/p/<project>/api/query` with the built-in `_list` and `_get` queries.
+
+## 2. You (or your agent) write code
+
+```sh
+npx enterprised init                # adds enterprised/: schema.ts, functions.ts, worker.ts
+npx enterprised dev                 # runs locally; dashboard at http://localhost:8787/admin
+export ENTERPRISED_TOKEN=ent_...    # from https://app.enterprised.app/agent
+npx enterprised create my-app       # a hosted project
+npx enterprised deploy my-app       # your functions on Enterprised; the data stays
+```
+
+```ts
+// enterprised/functions.ts
+const { query, mutation } = defineFunctions(schema);
+export const listTasks = query({ handler: (ctx) => ctx.db.query("tasks").order("desc").collect() });
+export const addTask = mutation({ args: { text: v.string() }, handler: (ctx, { text }) => ctx.db.insert("tasks", { text, done: false }) });
+```
+
+```ts
+// in your app
+import type * as api from "./enterprised/functions";
+const db = new EnterprisedClient<typeof api>("https://app.enterprised.app/p/my-app");
+const tasks = useQuery(db, "listTasks", {});   // live: re-renders when tasks change
+await db.mutation("addTask", { text: "Ship it" });
+```
+
+## What it guarantees
+
+- A mutation is all or nothing, and mutations run one at a time.
+- Every write is checked against the table's fields; every function's arguments against its own.
+- Live queries update when a table they read changes, and only then.
+- Types flow from your functions file to the client: a wrong name or field fails to compile.
+- Changing a table's fields is refused if documents already in it would no longer fit.
+
+## Layout
+
+- `src/` engine (SQLite + functions + live queries), server (Durable Object + worker), admin panel, client, React hooks
+- `runtime/` the stock runtime every new project starts on (`npm run build:runtime` → `dist/project-runtime.js`,
+  copied into the app as `workers/lib/project-runtime.txt`)
+- `bin/enterprised.ts` the CLI
+- `test/` engine, tables and type checks (`npm test`, `npm run typecheck`)
+
+## Not yet
+
+Auth for your app's users (`ctx.auth`), indexes and pagination, actions and scheduled jobs, file storage, WebSocket
+hibernation, logs and usage in the dashboard. The public API has no rate limit of its own yet.
