@@ -124,7 +124,8 @@ async function admin(engine: Engine, req: Request, url: URL, env: ProjectEnv) {
 	}
 }
 
-export function createProject({ schema, functions, name: objectName = "main" }: { schema: Schema; functions: Record<string, unknown>; name?: string }) {
+// Declared return type: the class is local, and declarations cannot name its protected ctx and env.
+export function createProject({ schema, functions, name: objectName = "main" }: { schema: Schema; functions: Record<string, unknown>; name?: string }): { Project: typeof DurableObject<ProjectEnv>; worker: ExportedHandler<ProjectEnv> } {
 	class Project extends DurableObject<ProjectEnv> {
 		engine: Engine;
 		constructor(ctx: DurableObjectState, env: ProjectEnv) {

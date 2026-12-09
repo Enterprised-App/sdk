@@ -1,20 +1,33 @@
 {
 	"name": "enterprised-sdk",
 	"version": "0.1.0",
-	"private": true,
 	"description": "Use Enterprised as the backend for any app: typed tables, server functions, live queries and an admin panel, on Cloudflare.",
 	"type": "module",
 	"exports": {
-		".": "./src/index.ts",
-		"./server": "./src/server.ts",
-		"./client": "./src/client.ts",
-		"./react": "./src/react.ts"
+		".": {
+			"types": "./dist/src/index.d.ts",
+			"default": "./dist/src/index.js"
+		},
+		"./server": {
+			"types": "./dist/src/server.d.ts",
+			"default": "./dist/src/server.js"
+		},
+		"./client": {
+			"types": "./dist/src/client.d.ts",
+			"default": "./dist/src/client.js"
+		},
+		"./react": {
+			"types": "./dist/src/react.d.ts",
+			"default": "./dist/src/react.js"
+		}
 	},
 	"scripts": {
 		"test": "node --test test/*.test.ts",
 		"typecheck": "tsc --noEmit",
 		"dev": "cd example && wrangler dev",
-		"build:runtime": "esbuild runtime/project.ts --bundle --format=esm --platform=neutral --target=es2022 --main-fields=module,main --conditions=workerd,worker,import --external:cloudflare:* --outfile=dist/project-runtime.js"
+		"build:runtime": "esbuild runtime/project.ts --bundle --format=esm --platform=neutral --target=es2022 --main-fields=module,main --conditions=workerd,worker,import --external:cloudflare:* --outfile=dist/project-runtime.js",
+		"build": "rm -rf dist/src dist/bin && tsc -p tsconfig.build.json && chmod +x dist/bin/enterprised.js",
+		"prepublishOnly": "npm test && npm run typecheck && npm run build"
 	},
 	"peerDependencies": {
 		"react": "^19"
@@ -32,6 +45,33 @@
 		"wrangler": "4.170.0"
 	},
 	"bin": {
-		"enterprised": "./bin/enterprised.ts"
+		"enterprised": "./dist/bin/enterprised.js"
+	},
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Enterprised-App/sdk.git"
+	},
+	"homepage": "https://enterprised.app/developers",
+	"keywords": [
+		"backend",
+		"cloudflare",
+		"durable-objects",
+		"realtime",
+		"database",
+		"mcp",
+		"enterprised"
+	],
+	"engines": {
+		"node": ">=20"
+	},
+	"files": [
+		"dist/src",
+		"dist/bin",
+		"README.md",
+		"LICENSE"
+	],
+	"dependencies": {
+		"esbuild": "^0.28.2"
 	}
 }
