@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { Engine, type Sql } from "../src/engine.ts";
+import { Engine, type Caller, type Sql } from "../src/engine.ts";
 
 function sqlite(): Sql {
 	const db = new DatabaseSync(":memory:");
@@ -12,20 +12,21 @@ function sqlite(): Sql {
 	};
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
+const OWNER: Caller = { identity: null, admin: true };
 
 test("define a table, write to it, read it live", async () => {
 	const sql = sqlite();
 	const e = new Engine(sql, {}, {});
 	await e.defineTable("leads", { name: { type: "string" }, phone: { type: "string", optional: true }, budget: { type: "number" } });
 	const seen: unknown[] = [];
-	e.subscribe("_list", { table: "leads" }, (r) => seen.push(r));
+	e.subscribe("_list", { table: "leads" }, (r) => seen.push(r), OWNER);
 	await tick();
 	await e.adminWrite((db) => db.insert("leads" as never, { name: "Asha", budget: 50000 } as never));
 	assert.equal(seen.length, 2);
 	await assert.rejects(e.adminWrite((db) => db.insert("leads" as never, { name: "x", budget: "lots" } as never)), /budget must be a number/);
 	// Tables survive a restart: a new engine on the same storage sees them.
 	const again = new Engine(sql, {}, {});
-	assert.equal(((await again.query("_list", { table: "leads" })) as unknown[]).length, 1);
+	assert.equal(((await again.query("_list", { table: "leads" }, OWNER)) as unknown[]).length, 1);
 	assert.deepEqual(again.tableSpecs().map((t) => t.name), ["leads"]);
 });
 
@@ -50,4 +51,20 @@ test("bad specs and names are refused; only empty tables can be dropped", async 
 	await e.adminWrite((db) => db.delete(doc._id as never));
 	await e.dropTable("t");
 	assert.equal(e.tableSpecs().length, 0);
+});
+
+test("the public API reads a table with _list and _get only once the owner makes it public", async () => {
+	const e = new Engine(sqlite(), {}, {});
+	await e.defineTable("menu", { item: { type: "string" } });
+	await e.defineTable("leads", { name: { type: "string" } });
+	const dish = await e.adminWrite((db) => db.insert("menu" as never, { item: "Dosa" } as never)) as string;
+	const lead = await e.adminWrite((db) => db.insert("leads" as never, { name: "Asha" } as never)) as string;
+	await assert.rejects(e.query("_list", { table: "menu" }), /not public/);
+	assert.throws(() => e.setPublicTables(["Menu!"]), /table names/);
+	e.setPublicTables(["menu"]);
+	assert.equal(((await e.query("_list", { table: "menu" })) as unknown[]).length, 1);
+	assert.equal(((await e.query("_get", { id: dish })) as { item: string }).item, "Dosa");
+	await assert.rejects(e.query("_list", { table: "leads" }), /not public/);
+	await assert.rejects(e.query("_get", { id: lead }), /not public/);
+	assert.equal(((await e.query("_list", { table: "leads" }, OWNER)) as unknown[]).length, 1); // the owner reads everything
 });

@@ -1,4 +1,4 @@
-// The admin panel: one page, no build step. Sidebar items are pages (#/data/<table>, #/functions).
+// The admin panel: one page, no build step. Sidebar items are pages (#/data/<table>, #/functions, #/settings).
 // Every value from the project is written with textContent, never as HTML.
 export const adminHtml = /* html */ `<!doctype html>
 <html lang="en">
@@ -88,12 +88,15 @@ async function route() {
 		tables.map((t) => $("a", { href: "#/data/" + encodeURIComponent(t.name), "aria-current": hash === "/data/" + t.name ? "page" : "false" }, $("span", { text: t.name }), $("small", { text: String(t.count) }))),
 		$("a", { href: "#/new-table", "aria-current": hash === "/new-table" ? "page" : "false" }, $("span", { text: "+ New table" })),
 		$("div", { class: "label", text: "Functions" }),
-		$("a", { href: "#/functions", "aria-current": hash === "/functions" ? "page" : "false" }, $("span", { text: "Run a function" }), $("small", { text: String(fns.length) })));
+		$("a", { href: "#/functions", "aria-current": hash === "/functions" ? "page" : "false" }, $("span", { text: "Run a function" }), $("small", { text: String(fns.length) })),
+		$("div", { class: "label", text: "Project" }),
+		$("a", { href: "#/settings", "aria-current": hash === "/settings" ? "page" : "false" }, $("span", { text: "Sign-in and access" })));
 	const main = $("main");
 	root.replaceChildren($("div", { class: "app" }, $("aside", {}, $("div", { class: "brand" }, $("i"), "Enterprised admin"), nav), main));
 	if (hash.startsWith("/data/")) { const name = decodeURIComponent(hash.slice(6)); dataPage(main, tables.find((t) => t.name === name), specs.find((t) => t.name === name)); }
 	else if (hash.startsWith("/table/")) tablePage(main, specs.find((t) => t.name === decodeURIComponent(hash.slice(7))), tables);
 	else if (hash === "/new-table") tablePage(main, null, tables);
+	else if (hash === "/settings") settingsPage(main, tables);
 	else functionsPage(main, fns);
 }
 
@@ -180,6 +183,42 @@ function tablePage(main, spec, tables) {
 		$("div", { class: "row" }, $("button", { text: "+ Add field", on: { click: () => { rows.push({ name: "", type: "string" }); draw(); } } }),
 			$("button", { class: "primary", text: editing ? "Save fields" : "Create table", on: { click: save } }),
 			editing ? $("button", { class: "danger", text: "Delete table", on: { click: drop } }) : null));
+}
+
+// Sign-in providers (whose tokens the public API accepts) and which tables anyone may read with _list and _get.
+async function settingsPage(main, tables) {
+	let s;
+	try { s = await api("settings"); } catch (e) { return main.append($("p", { class: "err", text: e.message })); }
+	const providers = s.providers.map((p) => ({ ...p }));
+	const pub = new Set(s.publicTables);
+	const list = $("div");
+	const error = $("p", { class: "err" });
+	const saved = $("p", { class: "sub", style: "margin:8px 0 0" });
+	const draw = () => list.replaceChildren(...providers.map((p, i) => $("div", { class: "panel", style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px;margin-bottom:8px" },
+		$("input", { value: p.issuer, placeholder: "Issuer, e.g. https://your-app.clerk.accounts.dev", style: "flex:2;min-width:240px", on: { input: (e) => (p.issuer = e.target.value) } }),
+		$("input", { value: p.audience, placeholder: "Audience (your app's client ID)", style: "flex:1;min-width:180px", on: { input: (e) => (p.audience = e.target.value) } }),
+		$("button", { class: "danger", text: "Remove", on: { click: () => { providers.splice(i, 1); draw(); } } }))));
+	draw();
+	const boxes = tables.map((t) => $("label", { style: "display:flex;gap:8px;align-items:center;padding:6px 0" },
+		$("input", { type: "checkbox", style: "width:auto", ...(pub.has(t.name) ? { checked: "" } : {}), on: { change: (e) => (e.target.checked ? pub.add(t.name) : pub.delete(t.name)) } }),
+		$("span", { text: t.name })));
+	async function save() {
+		error.textContent = ""; saved.textContent = "";
+		try {
+			const r = await api("settings", { method: "POST", body: JSON.stringify({ providers: providers.filter((p) => p.issuer.trim() || p.audience.trim()), publicTables: [...pub] }) });
+			providers.splice(0, providers.length, ...r.providers); draw(); saved.textContent = "Saved.";
+		} catch (e) { error.textContent = e.message; }
+	}
+	main.append($("h1", { text: "Sign-in and access" }),
+		$("p", { class: "sub", text: "Who your app's users are, and what anyone can read without a function." }),
+		$("div", { class: "panel" }, $("strong", { text: "Sign-in providers" }),
+			$("p", { class: "sub", style: "margin:4px 0 12px", text: "Your app signs people in with a provider such as Clerk, Auth0, Google or Firebase and sends their ID token. Functions read the user with ctx.auth.getUserIdentity()." }),
+			s.providersFromCode.length ? $("p", { class: "sub", text: "Also set in code: " + s.providersFromCode.map((p) => p.issuer).join(", ") }) : null,
+			list, $("button", { text: "+ Add provider", on: { click: () => { providers.push({ issuer: "", audience: "" }); draw(); } } })),
+		$("div", { class: "panel" }, $("strong", { text: "Public tables" }),
+			$("p", { class: "sub", style: "margin:4px 0 8px", text: "Anyone with your project's address can read these with the built-in _list and _get. Leave a table unticked to keep it to you and your functions." }),
+			tables.length ? boxes : $("p", { class: "sub", text: "No tables yet." })),
+		error, $("div", { class: "row" }, $("button", { class: "primary", text: "Save", on: { click: save } })), saved);
 }
 
 function functionsPage(main, fns) {

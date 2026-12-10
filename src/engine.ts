@@ -40,6 +40,16 @@ export interface DbReader<S extends Schema> {
 	get<T extends TableName<S>>(id: Id<T>): Promise<Doc<S, T> | null>;
 	query<T extends TableName<S>>(table: T): QueryBuilder<Doc<S, T>>;
 }
+/** Who is calling, from a verified sign-in token (see auth.ts). tokenIdentifier is unique per person per provider. */
+export type UserIdentity = { subject: string; issuer: string; tokenIdentifier: string; email?: string; name?: string; [claim: string]: unknown };
+export interface Auth {
+	/** The signed-in caller, or null for anyone else (and for the dashboard, which acts as the owner, not a user). */
+	getUserIdentity(): Promise<UserIdentity | null>;
+}
+/** The caller of one function run. `admin` is the owner (dashboard, MCP); the public API never sets it. */
+export type Caller = { identity: UserIdentity | null; admin?: boolean };
+export const ANONYMOUS: Caller = { identity: null };
+
 export interface DbWriter<S extends Schema> extends DbReader<S> {
 	insert<T extends TableName<S>>(table: T, value: Fields<S, T>): Promise<Id<T>>;
 	/** Changes some fields. A field set to undefined is removed (if the table allows it to be missing). */
@@ -62,10 +72,10 @@ export type FunctionDef<K extends "query" | "mutation" = "query" | "mutation", A
 /** `const { query, mutation } = defineFunctions(schema)`: functions whose `ctx.db` knows your tables. */
 export function defineFunctions<S extends Schema>(_schema: S) {
 	return {
-		query<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbReader<S> }, args: InferShape<A>) => R | Promise<R> }) {
+		query<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbReader<S>; auth: Auth }, args: InferShape<A>) => R | Promise<R> }) {
 			return { kind: "query", args: def.args && v.object(def.args), handler: def.handler } as FunctionDef<"query", InferShape<A>, Awaited<R>>;
 		},
-		mutation<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbWriter<S> }, args: InferShape<A>) => R | Promise<R> }) {
+		mutation<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbWriter<S>; auth: Auth }, args: InferShape<A>) => R | Promise<R> }) {
 			return { kind: "mutation", args: def.args && v.object(def.args), handler: def.handler } as FunctionDef<"mutation", InferShape<A>, Awaited<R>>;
 		},
 	};
@@ -235,7 +245,7 @@ function builder<D extends Row>(load: () => D[], keep: ((d: D) => boolean)[] = [
 }
 
 export type Result = { value: unknown } | { error: string };
-type Sub = { name: string; args: unknown; tables: Set<string>; last?: string; result?: Result; listeners: Set<(r: Result) => void> };
+type Sub = { name: string; args: unknown; caller: Caller; tables: Set<string>; last?: string; result?: Result; listeners: Set<(r: Result) => void> };
 
 export class Engine {
 	private lock: Promise<unknown> = Promise.resolve();
@@ -254,6 +264,7 @@ export class Engine {
 		sql.exec("CREATE TABLE IF NOT EXISTS _docs (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL)");
 		sql.exec("CREATE INDEX IF NOT EXISTS _docs_tbl ON _docs (tbl)");
 		sql.exec("CREATE TABLE IF NOT EXISTS _tables (name TEXT PRIMARY KEY, fields TEXT NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS _settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 		this.schema = this.loadSchema();
 	}
 
@@ -315,30 +326,32 @@ export class Engine {
 		});
 	}
 
-	private async exec(name: string, args: unknown, kind?: "query" | "mutation") {
+	private async exec(name: string, args: unknown, kind: "query" | "mutation" | undefined, caller: Caller) {
 		const f = this.fn(name, kind);
 		const a = args ?? {};
 		if (f.args) assertValid(f.args, a);
+		if (!(name in this.functions) && name in builtins && !caller.admin) this.checkPublicRead(a as { table?: string; id?: string }); // built-ins read raw tables
 		const tx = new Tx(this, f.kind === "mutation");
-		const value = await f.handler({ db: tx.db() }, a);
+		const auth: Auth = { getUserIdentity: async () => caller.identity };
+		const value = await f.handler({ db: tx.db(), auth }, a);
 		return { value: value === undefined ? null : value, tx, kind: f.kind };
 	}
 
-	async query(name: string, args?: unknown) {
-		return (await this.exec(name, args, "query")).value;
+	async query(name: string, args?: unknown, caller: Caller = ANONYMOUS) {
+		return (await this.exec(name, args, "query", caller)).value;
 	}
 
 	/** Runs a mutation after every earlier one has finished, then updates the live queries it affects. */
-	mutation(name: string, args?: unknown) {
+	mutation(name: string, args?: unknown, caller: Caller = ANONYMOUS) {
 		return this.write(async () => {
-			const { value, tx } = await this.exec(name, args, "mutation");
+			const { value, tx } = await this.exec(name, args, "mutation", caller);
 			return { value, tables: tx.commit() };
 		});
 	}
 
 	/** Runs either kind; used by the admin panel's function runner. */
-	async run(name: string, args?: unknown) {
-		return this.fn(name).kind === "query" ? this.query(name, args) : this.mutation(name, args);
+	async run(name: string, args?: unknown, caller: Caller = { identity: null, admin: true }) {
+		return this.fn(name).kind === "query" ? this.query(name, args, caller) : this.mutation(name, args, caller);
 	}
 
 	private write<T>(body: () => Promise<{ value: T; tables: Set<string> }>): Promise<T> {
@@ -354,11 +367,12 @@ export class Engine {
 	// ---- Live queries ----
 
 	/** Calls `listener` with the result now and again whenever it changes. Returns a function that stops it. */
-	subscribe(name: string, args: unknown, listener: (r: Result) => void): () => void {
-		const key = `${name}\u0000${JSON.stringify(args ?? {})}`;
+	subscribe(name: string, args: unknown, listener: (r: Result) => void, caller: Caller = ANONYMOUS): () => void {
+		// Callers share a live query only if they are the same person: a function may answer differently per user.
+		const key = `${name}\u0000${JSON.stringify(args ?? {})}\u0000${caller.admin ? "admin" : caller.identity?.tokenIdentifier ?? ""}`;
 		let sub = this.subs.get(key);
 		if (!sub) {
-			sub = { name, args, tables: new Set(), listeners: new Set() };
+			sub = { name, args, caller, tables: new Set(), listeners: new Set() };
 			this.subs.set(key, sub);
 			void this.recompute(sub);
 		} else if (sub.result) listener(sub.result);
@@ -372,7 +386,7 @@ export class Engine {
 	private async recompute(sub: Sub) {
 		let result: Result;
 		try {
-			const { value, tx } = await this.exec(sub.name, sub.args, "query");
+			const { value, tx } = await this.exec(sub.name, sub.args, "query", sub.caller);
 			sub.tables = tx.reads;
 			result = { value };
 		} catch (e) {
@@ -387,6 +401,33 @@ export class Engine {
 
 	private async refresh(tables: Set<string>) {
 		for (const sub of [...this.subs.values()]) if ([...sub.tables].some((t) => tables.has(t))) await this.recompute(sub);
+	}
+
+	// ---- Settings: sign-in providers and public tables ----
+
+	setting<T>(key: string, fallback: T): T {
+		const row = this.sql.exec("SELECT value FROM _settings WHERE key = ?", key)[0];
+		return row ? (JSON.parse(row.value as string) as T) : fallback;
+	}
+
+	saveSetting(key: string, value: unknown) {
+		this.sql.exec("INSERT INTO _settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+	}
+
+	/** Tables anyone may read with the built-in _list and _get, from the public API. Everything else is owner-only. */
+	publicTables(): string[] {
+		return this.setting<string[]>("publicTables", []);
+	}
+
+	setPublicTables(tables: unknown) {
+		if (!Array.isArray(tables) || !tables.every((t) => typeof t === "string" && NAME.test(t))) throw new FunctionError("publicTables must be a list of table names");
+		this.saveSetting("publicTables", [...new Set(tables as string[])].sort());
+		return this.publicTables();
+	}
+
+	private checkPublicRead(a: { table?: string; id?: string }) {
+		const table = a.table ?? String(a.id ?? "").split(":")[0];
+		if (!this.publicTables().includes(table)) throw new FunctionError(`"${table}" is not public. The owner can make it readable by anyone in the dashboard's Settings, or read it through a function.`);
 	}
 
 	// ---- Admin: data browser ----

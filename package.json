@@ -1,6 +1,6 @@
 {
 	"name": "enterprised-sdk",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Use Enterprised as the backend for any app: typed tables, server functions, live queries and an admin panel, on Cloudflare.",
 	"type": "module",
 	"exports": {
