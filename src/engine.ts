@@ -255,6 +255,8 @@ const SYSTEM = ["_id", "_creationTime"];
 /** One function call's view of the data: reads see its own buffered writes. */
 class Tx {
 	readonly reads = new Set<string>();
+	/** Tables changed other than through documents, such as "_files" when a mutation deletes a file. */
+	readonly touched = new Set<string>();
 	readonly writes = new Map<string, Write>();
 	/** Run inside the commit's transaction (scheduled jobs, file rows), and after it (deleting stored files). */
 	readonly onCommit: (() => void)[] = [];
@@ -418,7 +420,7 @@ class Tx {
 			}
 			for (const f of this.onCommit) f();
 		});
-		return new Set([...this.writes.values()].map((w) => w.table));
+		return new Set([...[...this.writes.values()].map((w) => w.table), ...this.touched]);
 	}
 }
 
@@ -600,6 +602,9 @@ function decodeSearchCursor(cursor: string, plan: Plan) {
 }
 
 export type Result = { value: unknown } | { error: string };
+const CACHE_SIZE = 500;
+/** Same function, same arguments, same person: the same answer. */
+const liveKey = (name: string, args: unknown, caller: Caller) => `${name}\u0000${JSON.stringify(args ?? {})}\u0000${caller.admin ? "admin" : caller.identity?.tokenIdentifier ?? ""}`;
 type Sub = { name: string; args: unknown; caller: Caller; tables: Set<string>; last?: string; result?: Result; listeners: Set<(r: Result) => void> };
 
 /** Where stored files live: an R2 bucket in production, a Map in tests. Keys are storage ids. */
@@ -615,6 +620,8 @@ export type EngineOptions = {
 	crons?: CronSpec[];
 	/** Called when the next due job changes, with its time (or null for none): the Durable Object sets its alarm. */
 	onSchedule?: (at: number | null) => void;
+	/** Called after each commit with the tables it changed (and "_logs" when a run is logged): the dashboard reloads. */
+	onChange?: (tables: string[]) => void;
 	now?: () => number;
 };
 export type Job = { id: string; at: number; name: string; args: Record<string, unknown>; kind: string;
@@ -633,6 +640,16 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 export class Engine {
 	private lock: Promise<unknown> = Promise.resolve();
 	private subs = new Map<string, Sub>();
+	// One-off query results, until a commit changes a table they read (or the schema, settings or env change). Oldest
+	// first, so the first key is the one to evict. JSON text, so a caller can't change what the next one gets.
+	// shortcut: a query that reads the clock (Date.now) is cached like any other; Convex freezes time in queries for this.
+	private cache = new Map<string, { tables: Set<string>; json: string }>();
+	private generation = 0;
+	private clearCache() { this.cache.clear(); this.generation++; }
+	private invalidate(tables: Set<string>) {
+		this.generation++;
+		for (const [k, c] of this.cache) if ([...c.tables].some((t) => tables.has(t))) this.cache.delete(k);
+	}
 	private alarmAt: number | null | undefined;
 
 	readonly sql: Sql;
@@ -775,6 +792,7 @@ export class Engine {
 			}
 			this.sql.exec("INSERT INTO _tables (name, fields) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET fields = excluded.fields", name, JSON.stringify(fields));
 			this.schema = this.loadSchema();
+			this.clearCache();
 			return { value: this.tableSpecs().find((t) => t.name === name), tables: new Set<string>() };
 		});
 	}
@@ -787,6 +805,7 @@ export class Engine {
 			if (this.sql.exec("SELECT 1 FROM _docs WHERE tbl = ? LIMIT 1", name).length) throw new FunctionError(`"${name}" still has documents. Delete them first.`);
 			this.sql.exec("DELETE FROM _tables WHERE name = ?", name);
 			this.schema = this.loadSchema();
+			this.clearCache();
 			return { value: null, tables: new Set<string>() };
 		});
 	}
@@ -827,6 +846,7 @@ export class Engine {
 				if (this.queryLogs.length > 1000) this.queryLogs.splice(0, this.queryLogs.length - 1000);
 			} else {
 				this.sql.exec("INSERT INTO _logs (at, name, kind, ms, error) VALUES (?, ?, ?, ?, ?)", start, name, kind, ms, error ?? null);
+				this.opts.onChange?.(["_logs"]);
 				this.sql.exec("DELETE FROM _logs WHERE rowid <= (SELECT MAX(rowid) - 1000 FROM _logs)");
 			}
 		}
@@ -844,8 +864,9 @@ export class Engine {
 		return Object.freeze({ ...fromWorker, ...this.setting<Record<string, string>>("env", {}) });
 	}
 
-	private storageReader(): StorageReader {
-		return { getUrl: async (id) => this.fileUrl(id), getMetadata: async (id) => this.fileMeta(id) };
+	private storageReader(reads: Set<string>): StorageReader {
+		// Reading a file counts as reading "_files", so deleting it re-runs the queries (live or cached) that read it.
+		return { getUrl: async (id) => (reads.add("_files"), this.fileUrl(id)), getMetadata: async (id) => (reads.add("_files"), this.fileMeta(id)) };
 	}
 
 	private scheduler(add: (write: () => void) => void): Scheduler {
@@ -874,22 +895,35 @@ export class Engine {
 		const auth: Auth = { getUserIdentity: async () => caller.identity };
 		const ctx = f.kind === "mutation"
 			? { db: tx.db(), auth, env: this.envVars(), scheduler: this.scheduler((w) => tx.onCommit.push(w)), storage: {
-				...this.storageReader(),
+				...this.storageReader(tx.reads),
 				generateUploadUrl: () => this.uploadUrl(),
 				delete: async (id: string) => {
 					const store = this.files();
 					if (!this.fileRow(id)) return;
 					tx.onCommit.push(() => this.sql.exec("DELETE FROM _files WHERE id = ?", id));
+					tx.touched.add("_files");
 					tx.afterCommit.push(() => store.delete(id));
 				},
 			} satisfies StorageWriter }
-			: { db: tx.db(), auth, env: this.envVars(), storage: this.storageReader() };
+			: { db: tx.db(), auth, env: this.envVars(), storage: this.storageReader(tx.reads) };
 		const value = await f.handler(ctx, a);
 		return { value: value === undefined ? null : value, tx, kind: f.kind };
 	}
 
 	query(name: string, args?: unknown, caller: Caller = ANONYMOUS, inner = false) {
-		return this.logged(name, "query", async () => (await this.exec(name, args, "query", caller, inner)).value);
+		// inner is in the key: an internal function's result must never be served to an outside caller.
+		const key = `${liveKey(name, args, caller)}\u0000${inner ? "inner" : ""}`;
+		return this.logged(name, "query", async () => {
+			const hit = this.cache.get(key);
+			if (hit) { this.cache.delete(key); this.cache.set(key, hit); return JSON.parse(hit.json) as unknown; }
+			const gen = this.generation;
+			const { value, tx } = await this.exec(name, args, "query", caller, inner);
+			if (gen === this.generation) { // nothing committed while it ran
+				this.cache.set(key, { tables: tx.reads, json: JSON.stringify(value) });
+				if (this.cache.size > CACHE_SIZE) this.cache.delete(this.cache.keys().next().value!);
+			}
+			return value;
+		});
 	}
 
 	/** Runs a mutation after every earlier one has finished, then updates the live queries it affects. */
@@ -921,7 +955,7 @@ export class Engine {
 			runAction: (n, a) => this.action(n, a, caller, true) as Promise<any>,
 			scheduler: this.scheduler((w) => { w(); this.wake(); }),
 			storage: {
-				...this.storageReader(),
+				...this.storageReader(new Set()) /* actions aren't cached */,
 				generateUploadUrl: () => this.uploadUrl(),
 				delete: (id) => this.deleteFile(id),
 				store: (file, type) => this.storeFile(file, type),
@@ -950,8 +984,10 @@ export class Engine {
 	private write<T>(body: () => Promise<{ value: T; tables: Set<string>; after?: (() => Promise<void>)[] }>): Promise<T> {
 		const next = this.lock.then(async () => {
 			const { value, tables, after } = await body();
+			if (tables.size) this.invalidate(tables);
 			this.wake();
 			await this.refresh(tables);
+			if (tables.size) this.opts.onChange?.([...tables]);
 			for (const f of after ?? []) await f().catch((e) => console.error(e));
 			return value;
 		});
@@ -1076,6 +1112,9 @@ export class Engine {
 		if (!this.fileRow(id)) return;
 		this.sql.exec("DELETE FROM _files WHERE id = ?", String(id));
 		await store.delete(String(id));
+		const files = new Set(["_files"]);
+		this.invalidate(files);
+		await this.refresh(files);
 	}
 
 	listFiles(limit = 200) {
@@ -1126,7 +1165,7 @@ export class Engine {
 	/** Calls `listener` with the result now and again whenever it changes. Returns a function that stops it. */
 	subscribe(name: string, args: unknown, listener: (r: Result) => void, caller: Caller = ANONYMOUS): () => void {
 		// Callers share a live query only if they are the same person: a function may answer differently per user.
-		const key = `${name}\u0000${JSON.stringify(args ?? {})}\u0000${caller.admin ? "admin" : caller.identity?.tokenIdentifier ?? ""}`;
+		const key = liveKey(name, args, caller);
 		let sub = this.subs.get(key);
 		if (!sub) {
 			sub = { name, args, caller, tables: new Set(), listeners: new Set() };
@@ -1168,6 +1207,7 @@ export class Engine {
 	}
 
 	saveSetting(key: string, value: unknown) {
+		this.clearCache(); // public tables and env change what a query may return
 		this.sql.exec("INSERT INTO _settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
 	}
 

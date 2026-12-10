@@ -15,6 +15,7 @@ const schema = defineSchema({
 	log: defineTable({ text: v.string() }),
 });
 const { query, mutation, action, internalMutation, internalQuery, httpAction } = defineFunctions(schema);
+const calls = { countLog: 0, secret: 0 };
 
 const fns = {
 	addNote: mutation({ args: { body: v.string(), channel: v.string() }, handler: (ctx, a) => ctx.db.insert("notes", a) }),
@@ -38,6 +39,9 @@ const fns = {
 		return { names, scores: hits.map((h) => Math.round(h._score * 1000) / 1000) };
 	} }),
 	getFood: internalQuery({ args: { id: v.id("foods") }, handler: (ctx, a) => ctx.db.get(a.id) }),
+	countLog: query({ handler: async (ctx) => { calls.countLog++; return { n: (await ctx.db.query("log").collect()).length, env: ctx.env.GREETING ?? null }; } }),
+	secretCount: internalQuery({ handler: async (ctx) => { calls.secret++; return (await ctx.db.query("log").collect()).length; } }),
+	addLog: mutation({ args: { text: v.string() }, handler: (ctx, a) => ctx.db.insert("log", a) }),
 	write: internalMutation({ args: { text: v.string() }, handler: (ctx, a) => ctx.db.insert("log", a) }),
 	logs: query({ handler: async (ctx) => (await ctx.db.query("log").collect()).map((l) => l.text) }),
 	later: mutation({ args: { text: v.string(), ms: v.number(), fail: v.optional(v.boolean()) }, handler: async (ctx, a) => {
@@ -89,6 +93,7 @@ function make(opts: Partial<EngineOptions> = {}, db = new DatabaseSync(":memory:
 	return { e, db, clock, alarms };
 }
 const ADMIN = { identity: null, admin: true };
+const ANONYMOUS_ACTION = { identity: null };
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 // ---- Actions and internal functions ----
@@ -321,4 +326,40 @@ test("HTTP routes: lookup, reserved paths, and handlers that write", async () =>
 	const res = await e.http("/hook", fns.hook, new Request("https://p.example/hook", { method: "POST", body: "from a webhook" }), { identity: null });
 	assert.equal(await res.text(), "ok");
 	assert.deepEqual(await e.query("logs"), ["from a webhook"]);
+});
+
+test("onChange: each commit reports the tables it changed; a failed mutation reports only its log", async () => {
+	const seen: string[][] = [];
+	const { e } = make({ onChange: (t) => seen.push(t) });
+	await e.mutation("addNote", { body: "hi", channel: "a" });
+	assert.ok(seen.some((t) => t.includes("notes")), "the insert is reported");
+	seen.length = 0;
+	await assert.rejects(e.mutation("failing", {}, { identity: null, admin: true }));
+	assert.deepEqual(seen, [["_logs"]], "nothing committed, only the run's log");
+	seen.length = 0;
+	await e.query("search", { q: "hi" });
+	assert.deepEqual(seen, [], "a successful query changes nothing");
+});
+
+test("query cache: reused until a commit touches a table it read; per caller; internal results stay internal", async () => {
+	const { e } = make();
+	calls.countLog = 0;
+	const first = (await e.query("countLog")) as { n: number };
+	first.n = 99; // a caller changing its copy must not change the next answer
+	assert.deepEqual(await e.query("countLog"), { n: 0, env: null });
+	assert.equal(calls.countLog, 1, "second call served from the cache");
+	await e.mutation("addNote", { body: "x", channel: "a" });
+	await e.query("countLog");
+	assert.equal(calls.countLog, 1, "a write to another table keeps it");
+	await e.mutation("addLog", { text: "hi" });
+	assert.deepEqual(await e.query("countLog"), { n: 1, env: null });
+	assert.equal(calls.countLog, 2, "a write to a table it read runs it again");
+	await e.query("countLog", {}, { identity: { tokenIdentifier: "u1" } as never });
+	assert.equal(calls.countLog, 3, "another caller gets their own answer");
+	e.setEnv({ GREETING: "hello" });
+	assert.deepEqual(await e.query("countLog"), { n: 1, env: "hello" }, "env changes clear the cache");
+	calls.secret = 0;
+	assert.equal(await e.query("secretCount", {}, ANONYMOUS_ACTION, true), 1);
+	await assert.rejects(e.query("secretCount"), /no function|internal/i, "cached internal result is not served outside");
+	assert.equal(calls.secret, 1);
 });

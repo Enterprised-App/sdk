@@ -4,15 +4,18 @@
 //   enterprised dev                  run it locally (wrangler dev), admin panel at http://localhost:8787/admin
 //   enterprised create <name>        create a project on Enterprised and print its URLs
 //   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
+//     --site <folder>                 also publish a built frontend (dist, build…) at the project's site address
+//     --spa                           a single-page app: unknown paths get index.html
 // Needs ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent) for create and deploy.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app").replace(/\/$/, "");
 const DIR = "enterprised";
-const [, , cmd, arg] = process.argv;
+const [, , cmd, arg, ...rest] = process.argv;
+const flag = (name: string) => rest.indexOf(name) >= 0 ? rest[rest.indexOf(name) + 1] ?? "" : undefined;
 /** One ES module for the Workers runtime; cloudflare:* stays an import the runtime provides. */
 export const ESBUILD = ["--bundle", "--format=esm", "--platform=neutral", "--target=es2022", "--main-fields=module,main", "--conditions=workerd,worker,import", "--external:cloudflare:*", "--log-level=warning"];
 
@@ -67,6 +70,8 @@ export default worker;
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
 	// File storage (ctx.storage): add an R2 bucket bound as FILES, e.g.
 	// "r2_buckets": [{ "binding": "FILES", "bucket_name": "my-project-files" }]
+	// Your frontend on the same host (deploy it with --site): after your build, serve its folder here, e.g.
+	// "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": true, "not_found_handling": "single-page-application" }
 }
 `,
 };
@@ -94,9 +99,17 @@ if (cmd === "init") {
 	if (built.status !== 0) die("the build failed (see above)");
 	const modules = [{ name: "worker.js", content: readFileSync(out, "utf8") }];
 	const main = "worker.js";
-	const p = await call(`/${encodeURIComponent(arg)}/deploy`, { main, modules });
-	console.log(`Deployed ${arg}\n  API:       ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}`);
+	const dir = flag("--site");
+	let site: { files: { path: string; content: string; encoding: "base64" }[]; spa: boolean } | undefined;
+	if (dir !== undefined) {
+		if (!dir || !existsSync(dir) || !statSync(dir).isDirectory()) die(`--site needs your built frontend's folder, like --site dist`);
+		const paths = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => statSync(join(dir, f)).isFile() && !f.split(/[\\/]/).some((part) => part.startsWith(".")));
+		if (!paths.length) die(`${dir} has no files; build your frontend first`);
+		site = { files: paths.map((f) => ({ path: f.split("\\").join("/"), content: readFileSync(join(dir, f)).toString("base64"), encoding: "base64" })), spa: rest.includes("--spa") };
+	}
+	const p = await call(`/${encodeURIComponent(arg)}/deploy`, { main, modules, ...(site ? { site } : {}) });
+	console.log(`Deployed ${arg}${site ? ` with ${site.files.length} site files` : ""}\n  API:       ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}${p.siteUrl ? `\n  Site:      ${p.siteUrl}` : ""}`);
 } else {
-	console.log("Usage: enterprised <init | dev | create <name> | deploy <project>>");
+	console.log("Usage: enterprised <init | dev | create <name> | deploy <project> [--site <folder>] [--spa]>");
 	if (cmd) process.exit(1);
 }

@@ -179,11 +179,13 @@ export function createProject({ schema, functions, name: objectName = "main", au
 				env: textEnv(env),
 				crons: crons?.jobs,
 				onSchedule: (at) => void (at === null ? ctx.storage.deleteAlarm() : ctx.storage.setAlarm(at)),
+				// Open dashboards reload the page they show. Their sockets are tagged "admin" and hibernate like any other.
+				onChange: (tables) => { for (const ws of ctx.getWebSockets("admin")) if ((ws.deserializeAttachment() as { admin?: boolean } | null)?.admin) send(ws, { type: "changed", tables }); },
 			});
 			if (env.PUBLIC_URL) this.engine.setOrigin(env.PUBLIC_URL.replace(/\/$/, ""));
 			// Sockets hibernate: when the object wakes, bring back each open socket's caller and live queries.
 			sql.exec("CREATE TABLE IF NOT EXISTS _sockets (sid TEXT PRIMARY KEY, state TEXT NOT NULL)");
-			const open = ctx.getWebSockets().map((ws) => this.restore(ws).sid);
+			const open = ctx.getWebSockets().filter((ws) => !ctx.getTags(ws).includes("admin")).map((ws) => this.restore(ws).sid);
 			sql.exec(`DELETE FROM _sockets WHERE sid NOT IN (${open.map(() => "?").join(", ")})`, ...open);
 		}
 
@@ -214,6 +216,14 @@ export function createProject({ schema, functions, name: objectName = "main", au
 		}
 
 		async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
+			if (this.ctx.getTags(ws).includes("admin")) { // a dashboard: its only message is the admin key, when no proxy added it
+				let m: { type?: string; key?: unknown };
+				try { m = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)); } catch { return; }
+				const ok = m.type === "auth" && !!this.env.ADMIN_KEY && sameKey(String(m.key ?? ""), this.env.ADMIN_KEY);
+				if (ok) ws.serializeAttachment({ admin: true });
+				send(ws, { type: "auth", ok });
+				return;
+			}
 			const st = this.sockets.get(ws) ?? this.restore(ws);
 			let m: { type?: string; id?: string; name?: string; args?: unknown; token?: string | null };
 			try { m = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)); } catch { return; }
@@ -247,6 +257,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 		}
 
 		async webSocketClose(ws: WebSocket, code: number) {
+			if (this.ctx.getTags(ws).includes("admin")) { try { ws.close(code === 1005 ? 1000 : code); } catch { /* already closed */ } return; }
 			const st = this.sockets.get(ws);
 			for (const sub of st?.subs.values() ?? []) sub.stop();
 			this.sockets.delete(ws);
@@ -264,6 +275,14 @@ export function createProject({ schema, functions, name: objectName = "main", au
 		async fetch(req: Request) {
 			const url = new URL(req.url);
 			if (!this.env.PUBLIC_URL) this.engine.setOrigin(url.origin);
+			if (url.pathname === "/admin/api/live") {
+				if (req.headers.get("upgrade") !== "websocket") return json({ error: "Connect with a WebSocket" }, 426);
+				if (!this.env.ADMIN_KEY) return json({ error: "The admin panel is off. Set the ADMIN_KEY secret to turn it on." }, 503);
+				const pair = new WebSocketPair();
+				this.ctx.acceptWebSocket(pair[1], ["admin"]);
+				pair[1].serializeAttachment({ admin: sameKey(bearer(req) ?? "", this.env.ADMIN_KEY) }); // else it sends {type:"auth", key}
+				return new Response(null, { status: 101, webSocket: pair[0] });
+			}
 			if (url.pathname.startsWith("/admin")) return admin(this.engine, req, url, this.env, fromCode);
 			if (url.pathname === "/api/ws") {
 				if (req.headers.get("upgrade") !== "websocket") return json({ error: "Connect with a WebSocket" }, 426);
