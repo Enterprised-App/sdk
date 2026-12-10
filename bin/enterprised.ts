@@ -65,6 +65,8 @@ export default worker;
 	"compatibility_date": "2026-12-01",
 	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
+	// File storage (ctx.storage): add an R2 bucket bound as FILES, e.g.
+	// "r2_buckets": [{ "binding": "FILES", "bucket_name": "my-project-files" }]
 }
 `,
 };

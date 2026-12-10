@@ -1,4 +1,5 @@
-// The admin panel: one page, no build step. Sidebar items are pages (#/data/<table>, #/functions, #/settings).
+// The admin panel: one page, no build step. Sidebar items are pages (#/data/<table>, #/functions, #/jobs, #/logs,
+// #/files, #/env, #/settings).
 // Every value from the project is written with textContent, never as HTML.
 export const adminHtml = /* html */ `<!doctype html>
 <html lang="en">
@@ -49,6 +50,13 @@ pre { background: var(--sand); border-radius: 8px; padding: 12px; font: 12.5px/1
 .fn[aria-pressed=true] { border-color: var(--ink); background: var(--sand); }
 .tag { font: 11px var(--mono); padding: 1px 8px; border-radius: 99px; background: var(--sand); color: var(--muted); }
 .login { max-width: 380px; margin: 18vh auto; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border-radius: 99px; padding: 4px 12px; font-size: 13px; }
+.chip[aria-pressed=true] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.state { font: 11px var(--mono); padding: 1px 8px; border-radius: 99px; background: var(--sand); }
+.state.failed { background: #fff1ec; color: #b33600; }
+.state.success { background: #ecf8ef; color: #15803d; }
+.state.pending, .state.inProgress { background: #fff7e6; color: #b45309; }
 @media (max-width: 760px) { .app { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--line); } }
 </style>
 </head>
@@ -89,7 +97,11 @@ async function route() {
 		$("a", { href: "#/new-table", "aria-current": hash === "/new-table" ? "page" : "false" }, $("span", { text: "+ New table" })),
 		$("div", { class: "label", text: "Functions" }),
 		$("a", { href: "#/functions", "aria-current": hash === "/functions" ? "page" : "false" }, $("span", { text: "Run a function" }), $("small", { text: String(fns.length) })),
+		$("a", { href: "#/jobs", "aria-current": hash === "/jobs" ? "page" : "false" }, $("span", { text: "Scheduled jobs" })),
+		$("a", { href: "#/logs", "aria-current": hash === "/logs" ? "page" : "false" }, $("span", { text: "Logs" })),
 		$("div", { class: "label", text: "Project" }),
+		$("a", { href: "#/files", "aria-current": hash === "/files" ? "page" : "false" }, $("span", { text: "Files" })),
+		$("a", { href: "#/env", "aria-current": hash === "/env" ? "page" : "false" }, $("span", { text: "Environment variables" })),
 		$("a", { href: "#/settings", "aria-current": hash === "/settings" ? "page" : "false" }, $("span", { text: "Sign-in and access" })));
 	const main = $("main");
 	root.replaceChildren($("div", { class: "app" }, $("aside", {}, $("div", { class: "brand" }, $("i"), "Enterprised admin"), nav), main));
@@ -97,6 +109,10 @@ async function route() {
 	else if (hash.startsWith("/table/")) tablePage(main, specs.find((t) => t.name === decodeURIComponent(hash.slice(7))), tables);
 	else if (hash === "/new-table") tablePage(main, null, tables);
 	else if (hash === "/settings") settingsPage(main, tables);
+	else if (hash === "/jobs") jobsPage(main);
+	else if (hash === "/logs") logsPage(main);
+	else if (hash === "/files") filesPage(main);
+	else if (hash === "/env") envPage(main);
 	else functionsPage(main, fns);
 }
 
@@ -228,7 +244,7 @@ function functionsPage(main, fns) {
 	const filter = $("input", { placeholder: "Filter functions", type: "search" });
 	const list = $("div");
 	const draw = () => list.replaceChildren(...fns.filter((f) => f.name.toLowerCase().includes(filter.value.toLowerCase())).map((f) =>
-		$("button", { class: "fn", "aria-pressed": String(f === picked), on: { click: () => { picked = f; draw(); } } }, $("span", { text: f.name }), $("span", { class: "tag", text: f.kind }))));
+		$("button", { class: "fn", "aria-pressed": String(f === picked), on: { click: () => { picked = f; draw(); } } }, $("span", { text: f.name }), $("span", { class: "tag", text: (f.internal ? "internal " : "") + f.kind }))));
 	filter.addEventListener("input", draw); draw();
 	async function run() {
 		if (!picked) return;
@@ -242,6 +258,86 @@ function functionsPage(main, fns) {
 			$("div", {}, filter, $("div", { style: "margin-top:10px" }, list)),
 			$("div", { class: "panel" }, $("strong", { text: "Arguments (JSON)" }), args, $("div", { class: "row" }, $("button", { class: "primary", text: "Run", on: { click: run } })), out))
 		: $("p", { class: "empty", text: "This project has no functions yet." }));
+}
+
+// A list page: a search box, filter chips, and a table drawn from rows. chips: [label, (row) => boolean].
+function listPage(main, { title, sub, rows, cols, chips = [], actions, empty }) {
+	const search = $("input", { type: "search", placeholder: "Filter" });
+	let chip = 0;
+	const chipBar = $("div", { class: "chips" });
+	const card = $("div", { class: "card" });
+	const draw = () => {
+		chipBar.replaceChildren(...chips.map(([label], i) => $("button", { class: "chip", "aria-pressed": String(i === chip), text: label, on: { click: () => { chip = i; draw(); } } })));
+		const q = search.value.toLowerCase();
+		const shown = rows.filter((r) => (!chips.length || chips[chip][1](r)) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
+		if (!shown.length) return card.replaceChildren($("p", { class: "empty", text: rows.length ? "Nothing matches the filter." : empty }));
+		card.replaceChildren($("table", {}, $("thead", {}, $("tr", {}, cols.map(([h]) => $("th", { text: h })), actions ? $("th") : null)),
+			$("tbody", {}, shown.map((r) => $("tr", {}, cols.map(([, cell]) => { const v = cell(r); return $("td", {}, v instanceof Node ? v : $("span", { title: show(v ?? ""), text: show(v ?? "") })); }), actions ? $("td", { class: "act" }, actions(r)) : null)))));
+	};
+	search.addEventListener("input", draw);
+	main.append($("h1", { text: title }), $("p", { class: "sub", text: sub }), $("div", { class: "bar" }, search, chipBar), card);
+	draw();
+}
+const when = (ms) => (ms ? new Date(ms).toLocaleString() : "");
+const state = (s) => $("span", { class: "state " + s, text: s });
+const remove = (path, id, ask) => async () => {
+	if (ask && !confirm(ask)) return;
+	try { await api(path, { method: "DELETE", body: JSON.stringify({ id }) }); route(); } catch (e) { alert(e.message); }
+};
+
+async function jobsPage(main) {
+	let r;
+	try { r = await api("jobs"); } catch (e) { return main.append($("p", { class: "err", text: e.message })); }
+	if (r.crons.length) main.append($("div", { class: "panel" }, $("strong", { text: "Cron jobs (times in UTC)" }),
+		$("pre", { text: r.crons.map((c) => c.name + "  →  " + c.fn + "  (" + c.schedule + ")").join(String.fromCharCode(10)) })));
+	listPage(main, { title: "Scheduled jobs", sub: "Functions planned with ctx.scheduler, and each cron run. Finished jobs are kept for 7 days.",
+		rows: r.jobs, empty: "Nothing scheduled yet.",
+		chips: [["All", () => true], ["Waiting", (j) => j.state === "pending" || j.state === "inProgress"], ["Failed", (j) => j.state === "failed"], ["Done", (j) => j.state === "success"]],
+		cols: [["When", (j) => when(j.at)], ["Function", (j) => j.name + (j.cron ? "  (cron: " + j.cron + ")" : "")], ["State", (j) => state(j.state)], ["Arguments", (j) => j.args], ["Error", (j) => j.error]],
+		actions: (j) => j.state === "pending" ? $("button", { class: "danger", text: "Cancel", on: { click: remove("jobs", j.id) } }) : null });
+}
+
+async function logsPage(main) {
+	let rows;
+	try { rows = await api("logs"); } catch (e) { return main.append($("p", { class: "err", text: e.message })); }
+	listPage(main, { title: "Logs", sub: "The last 1000 function runs. Successful queries are listed only since the project last started. console.log output goes to Cloudflare's Workers logs.",
+		rows, empty: "No function has run yet.",
+		chips: [["All", () => true], ["Errors", (l) => l.error !== undefined], ["Queries", (l) => l.kind === "query"], ["Mutations", (l) => l.kind === "mutation"], ["Actions", (l) => l.kind === "action" || l.kind === "http"]],
+		cols: [["When", (l) => when(l.at)], ["Function", (l) => l.name], ["Kind", (l) => l.kind], ["Took", (l) => l.ms + " ms"], ["Result", (l) => l.error === undefined ? state("success") : $("span", { class: "err", style: "margin:0", text: l.error })]] });
+}
+
+async function filesPage(main) {
+	let rows;
+	try { rows = await api("files"); } catch (e) { return main.append($("p", { class: "err", text: e.message })); }
+	const size = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+	listPage(main, { title: "Files", sub: "Files stored with ctx.storage, kept in your R2 bucket. Anyone with a file's link can download it.",
+		rows, empty: "No files yet.",
+		chips: [["All", () => true], ["Images", (f) => (f.contentType || "").startsWith("image/")], ["Other", (f) => !(f.contentType || "").startsWith("image/")]],
+		cols: [["File", (f) => $("a", { href: f.url, target: "_blank", rel: "noopener", text: f._id })], ["Type", (f) => f.contentType], ["Size", (f) => size(f.size)], ["Added", (f) => when(f._creationTime)]],
+		actions: (f) => $("button", { class: "danger", text: "Delete", on: { click: remove("files", f._id, "Delete " + f._id + "? Links to it stop working.") } }) });
+}
+
+async function envPage(main) {
+	let r;
+	try { r = await api("env"); } catch (e) { return main.append($("p", { class: "err", text: e.message })); }
+	const rows = Object.entries(r.values).map(([name, value]) => ({ name, value }));
+	const list = $("div");
+	const error = $("p", { class: "err" });
+	const saved = $("p", { class: "sub", style: "margin:8px 0 0" });
+	const draw = () => list.replaceChildren(...rows.map((row, i) => $("div", { class: "panel", style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px;margin-bottom:8px" },
+		$("input", { value: row.name, placeholder: "NAME", style: "flex:1;min-width:160px", on: { input: (e) => (row.name = e.target.value) } }),
+		$("input", { value: row.value, placeholder: "value", type: "password", style: "flex:2;min-width:220px", on: { input: (e) => (row.value = e.target.value), focus: (e) => (e.target.type = "text"), blur: (e) => (e.target.type = "password") } }),
+		$("button", { class: "danger", text: "Remove", on: { click: () => { rows.splice(i, 1); draw(); } } }))));
+	draw();
+	async function save() {
+		error.textContent = ""; saved.textContent = "";
+		try { await api("env", { method: "POST", body: JSON.stringify({ values: Object.fromEntries(rows.filter((x) => x.name.trim()).map((x) => [x.name.trim(), x.value])) }) }); saved.textContent = "Saved. Functions see the new values from their next run."; }
+		catch (e) { error.textContent = e.message; }
+	}
+	main.append($("h1", { text: "Environment variables" }),
+		$("p", { class: "sub", text: "Values your functions read from ctx.env, such as API keys. Only you and your functions see them, never your app's users." }),
+		r.fromWorker.length ? $("p", { class: "sub", text: "Also set on the worker (wrangler vars and secrets): " + r.fromWorker.join(", ") + ". A value here with the same name wins." }) : null,
+		list, $("div", { class: "row" }, $("button", { text: "+ Add variable", on: { click: () => { rows.push({ name: "", value: "" }); draw(); } } }), $("button", { class: "primary", text: "Save", on: { click: save } })), error, saved);
 }
 
 addEventListener("hashchange", route);

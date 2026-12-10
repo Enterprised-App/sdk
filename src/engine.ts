@@ -7,7 +7,12 @@
 // - Mutations run one at a time, in order, so two mutations never see each other half done.
 // - Every write is checked against the table's validator, and every function's arguments against its own.
 // - A live query re-runs after a mutation writes to a table it read, and its subscribers hear only real changes.
-import { assertValid, v, type Id, type InferShape, type Shape, type Validator } from "./values.ts";
+// - Search and vector indexes are written in the same transaction as the documents, so they are never behind.
+// - A scheduled mutation runs exactly once: it is marked done in the transaction that commits its writes.
+//   A scheduled action runs at most once.
+import { nextRun, type CronSpec } from "./cron.ts";
+import { checkVector, dot, ftsName, matchQuery, MAX_TERMS, normalize, termsOf, textMatches, toF32, vecName, type SearchIndexDef, type VectorIndexDef } from "./search.ts";
+import { assertValid, v, ValidationError, type Id, type InferShape, type Shape, type Validator } from "./values.ts";
 
 export type Row = Record<string, unknown>;
 export interface Sql {
@@ -19,28 +24,50 @@ export interface Sql {
 // ---- Schema ----
 
 export type Indexes = Record<string, readonly string[]>;
-export type TableDef<S extends Shape = Shape, I extends Indexes = {}> = {
+export type SearchIndexes = Record<string, SearchIndexDef>;
+export type VectorIndexes = Record<string, VectorIndexDef>;
+export type TableDef<S extends Shape = Shape, I extends Indexes = {}, SI extends SearchIndexes = {}, VI extends VectorIndexes = {}> = {
 	shape: S;
 	validator: Validator<InferShape<S>>;
 	indexes: I;
+	searchIndexes: SI;
+	vectorIndexes: VI;
 	/** Adds an index: queries that use it with `withIndex` read only the matching documents, in the index's order. */
-	index<N extends string, const F extends readonly (keyof S & string)[]>(name: N, fields: F): TableDef<S, I & { [K in N]: F }>;
+	index<N extends string, const F extends readonly (keyof S & string)[]>(name: N, fields: F): TableDef<S, I & { [K in N]: F }, SI, VI>;
+	/** Adds full-text search over one text field, with optional fields to filter on exactly. Query it with `withSearchIndex`. */
+	searchIndex<N extends string, const SF extends keyof S & string, const FF extends readonly (keyof S & string)[] = []>(
+		name: N, def: { searchField: SF; filterFields?: FF }): TableDef<S, I, SI & { [K in N]: { searchField: SF; filterFields: FF } }, VI>;
+	/** Adds vector search over a field holding a list of numbers (an embedding). Search it with `ctx.vectorSearch` in an action. */
+	vectorIndex<N extends string, const VF extends keyof S & string, const FF extends readonly (keyof S & string)[] = []>(
+		name: N, def: { vectorField: VF; dimensions: number; filterFields?: FF }): TableDef<S, I, SI, VI & { [K in N]: { vectorField: VF; dimensions: number; filterFields: FF } }>;
 };
-export type Schema = Record<string, TableDef<any, any>>;
+export type Schema = Record<string, TableDef<any, any, any, any>>;
 /** Names that go into SQL as written (index, table and field names), so they are checked first. */
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-function tableDef(shape: Shape, indexes: Indexes): TableDef<any, any> {
+function tableDef(shape: Shape, indexes: Indexes, search: SearchIndexes, vectors: VectorIndexes): TableDef<any, any, any, any> {
+	const fresh = (name: string, fields: readonly string[]) => {
+		if (!IDENT.test(name)) throw new Error(`Index name "${name}": use letters, numbers and _`);
+		if (name in indexes || name in search || name in vectors) throw new Error(`There are two indexes called "${name}"`);
+		if (!fields.length || fields.some((f) => !IDENT.test(f) || !(f in shape))) throw new Error(`Index "${name}" must list fields of its table`);
+	};
 	return {
-		shape, validator: v.object(shape), indexes,
+		shape, validator: v.object(shape), indexes, searchIndexes: search, vectorIndexes: vectors,
 		index(name: string, fields: readonly string[]) {
-			if (!IDENT.test(name)) throw new Error(`Index name "${name}": use letters, numbers and _`);
-			if (name in indexes) throw new Error(`There are two indexes called "${name}"`);
-			if (!fields.length || fields.some((f) => !IDENT.test(f) || !(f in shape))) throw new Error(`Index "${name}" must list fields of its table`);
-			return tableDef(shape, { ...indexes, [name]: [...fields] });
+			fresh(name, fields);
+			return tableDef(shape, { ...indexes, [name]: [...fields] }, search, vectors);
+		},
+		searchIndex(name: string, def: { searchField: string; filterFields?: readonly string[] }) {
+			fresh(name, [def.searchField, ...(def.filterFields ?? [])]);
+			return tableDef(shape, indexes, { ...search, [name]: { searchField: def.searchField, filterFields: [...(def.filterFields ?? [])] } }, vectors);
+		},
+		vectorIndex(name: string, def: { vectorField: string; dimensions: number; filterFields?: readonly string[] }) {
+			fresh(name, [def.vectorField, ...(def.filterFields ?? [])]);
+			if (!Number.isInteger(def.dimensions) || def.dimensions < 2 || def.dimensions > 4096) throw new Error(`Vector index "${name}": dimensions must be a whole number from 2 to 4096`);
+			return tableDef(shape, indexes, search, { ...vectors, [name]: { vectorField: def.vectorField, dimensions: def.dimensions, filterFields: [...(def.filterFields ?? [])] } });
 		},
 	};
 }
-export const defineTable = <S extends Shape>(shape: S): TableDef<S> => tableDef(shape, {}) as TableDef<S>;
+export const defineTable = <S extends Shape>(shape: S): TableDef<S> => tableDef(shape, {}, {}, {}) as TableDef<S>;
 export const defineSchema = <S extends Schema>(tables: S): S => tables;
 
 export type TableName<S extends Schema> = keyof S & string;
@@ -58,21 +85,30 @@ export interface IndexRange<D> {
 	lte<K extends keyof D & string>(field: K, value: D[K]): IndexRange<D>;
 }
 export type Page<D> = { page: D[]; isDone: boolean; continueCursor: string | null };
-export interface QueryBuilder<D, I extends Indexes = Indexes> {
+/** A search: one `search` on the index's text field, then `eq` on its filter fields. */
+export interface SearchFilter<D> {
+	search(field: keyof D & string, query: string): SearchFilter<D>;
+	eq<K extends keyof D & string>(field: K, value: D[K]): SearchFilter<D>;
+}
+export interface QueryBuilder<D, I extends Indexes = Indexes, SI extends SearchIndexes = SearchIndexes> {
 	/** Reads through an index: only matching documents are read, sorted by the index's fields. */
-	withIndex<N extends keyof I & string>(name: N, range?: (q: IndexRange<D>) => IndexRange<D>): QueryBuilder<D, I>;
-	filter(keep: (doc: D) => boolean): QueryBuilder<D, I>;
-	order(direction: "asc" | "desc"): QueryBuilder<D, I>;
+	withIndex<N extends keyof I & string>(name: N, range?: (q: IndexRange<D>) => IndexRange<D>): QueryBuilder<D, I, SI>;
+	/** Full-text search: the best matches first (any word; the last also as a prefix). At most 1024 results. */
+	withSearchIndex<N extends keyof SI & string>(name: N, search: (q: SearchFilter<D>) => SearchFilter<D>): QueryBuilder<D, I, SI>;
+	filter(keep: (doc: D) => boolean): QueryBuilder<D, I, SI>;
+	order(direction: "asc" | "desc"): QueryBuilder<D, I, SI>;
 	collect(): Promise<D[]>;
 	take(n: number): Promise<D[]>;
 	first(): Promise<D | null>;
 	/** One page of results and a cursor for the next. A page can be shorter than numItems when `filter` drops some. */
 	paginate(options: { numItems: number; cursor?: string | null }): Promise<Page<D>>;
 }
-type IndexesOf<S extends Schema, T extends TableName<S>> = S[T] extends TableDef<any, infer I> ? I : {};
+type IndexesOf<S extends Schema, T extends TableName<S>> = S[T] extends TableDef<any, infer I, any, any> ? I : {};
+type SearchOf<S extends Schema, T extends TableName<S>> = S[T] extends TableDef<any, any, infer SI, any> ? SI : {};
+type VectorsOf<S extends Schema, T extends TableName<S>> = S[T] extends TableDef<any, any, any, infer VI> ? VI : {};
 export interface DbReader<S extends Schema> {
 	get<T extends TableName<S>>(id: Id<T>): Promise<Doc<S, T> | null>;
-	query<T extends TableName<S>>(table: T): QueryBuilder<Doc<S, T>, IndexesOf<S, T>>;
+	query<T extends TableName<S>>(table: T): QueryBuilder<Doc<S, T>, IndexesOf<S, T>, SearchOf<S, T>>;
 }
 /** Who is calling, from a verified sign-in token (see auth.ts). tokenIdentifier is unique per person per provider. */
 export type UserIdentity = { subject: string; issuer: string; tokenIdentifier: string; email?: string; name?: string; [claim: string]: unknown };
@@ -94,24 +130,83 @@ export interface DbWriter<S extends Schema> extends DbReader<S> {
 
 // ---- Functions ----
 
-export type FunctionDef<K extends "query" | "mutation" = "query" | "mutation", A = any, R = any> = {
+export type Kind = "query" | "mutation" | "action" | "http";
+export type FunctionDef<K extends Kind = Kind, A = any, R = any> = {
 	kind: K;
 	args?: Validator<any>;
 	handler: (ctx: any, args: A) => unknown;
+	/** Internal functions can't be called from outside: only by other functions, the scheduler, crons and the owner. */
+	internal?: boolean;
 	/** Type only: what the client passes and gets back. */
 	_args?: A;
 	_returns?: R;
 };
 
-/** `const { query, mutation } = defineFunctions(schema)`: functions whose `ctx.db` knows your tables. */
+/** Plans functions to run later. Names are function names, as the client uses them. */
+export interface Scheduler {
+	/** Runs `name` after `ms` milliseconds (0 = as soon as this function has finished). Returns the job's id. */
+	runAfter(ms: number, name: string, args?: Record<string, unknown>): Promise<Id<"_scheduled_functions">>;
+	runAt(time: number | Date, name: string, args?: Record<string, unknown>): Promise<Id<"_scheduled_functions">>;
+	/** Stops a job that hasn't started. */
+	cancel(id: Id<"_scheduled_functions">): Promise<void>;
+}
+export type FileMetadata = { _id: Id<"_storage">; _creationTime: number; size: number; contentType: string | null };
+export interface StorageReader {
+	/** The address the file is served at, or null if there is no such file. Anyone with the address can download it. */
+	getUrl(id: Id<"_storage">): Promise<string | null>;
+	getMetadata(id: Id<"_storage">): Promise<FileMetadata | null>;
+}
+export interface StorageWriter extends StorageReader {
+	/** An address the browser can POST a file to (for an hour). The answer is `{ storageId }`. */
+	generateUploadUrl(): Promise<string>;
+	/** Deletes the file (after this mutation commits, if it does). */
+	delete(id: Id<"_storage">): Promise<void>;
+}
+export interface StorageActionWriter extends StorageWriter {
+	store(file: Blob | ArrayBuffer | string, contentType?: string): Promise<Id<"_storage">>;
+	get(id: Id<"_storage">): Promise<Blob | null>;
+}
+/** Restricts a vector search to documents whose filter fields match: `q.eq(field, value)`, `q.or(a, b, ...)`. */
+export interface VectorFilter<D> {
+	eq<K extends keyof D & string>(field: K, value: D[K]): VectorFilterExpr;
+	or(...exprs: VectorFilterExpr[]): VectorFilterExpr;
+}
+export type VectorFilterExpr = { sql: string; params: unknown[] };
+export type Env = Readonly<Record<string, string>>;
+
+export type QueryCtx<S extends Schema> = { db: DbReader<S>; auth: Auth; storage: StorageReader; env: Env };
+export type MutationCtx<S extends Schema> = { db: DbWriter<S>; auth: Auth; storage: StorageWriter; scheduler: Scheduler; env: Env };
+export type ActionCtx<S extends Schema> = {
+	auth: Auth;
+	/** Runs a query, mutation or action by name, as the same caller. Each one is its own transaction. */
+	runQuery<R = any>(name: string, args?: Record<string, unknown>): Promise<R>;
+	runMutation<R = any>(name: string, args?: Record<string, unknown>): Promise<R>;
+	runAction<R = any>(name: string, args?: Record<string, unknown>): Promise<R>;
+	scheduler: Scheduler;
+	storage: StorageActionWriter;
+	env: Env;
+	/** The documents most similar to `vector`, best first, with a cosine `_score` from -1 to 1. */
+	vectorSearch<T extends TableName<S>, N extends keyof VectorsOf<S, T> & string>(table: T, index: N, query: {
+		vector: number[]; limit?: number; filter?: (q: VectorFilter<Doc<S, T>>) => VectorFilterExpr;
+	}): Promise<{ _id: Id<T>; _score: number }[]>;
+};
+
+/** `const { query, mutation, action, ... } = defineFunctions(schema)`: functions whose `ctx.db` knows your tables. */
 export function defineFunctions<S extends Schema>(_schema: S) {
+	const make = (kind: Kind, internal: boolean) => (def: { args?: Shape; handler: (ctx: any, args: any) => unknown }) =>
+		({ kind, internal, args: def.args && v.object(def.args), handler: def.handler });
+	type Def<C, A extends Shape, R> = { args?: A; handler: (ctx: C, args: InferShape<A>) => R | Promise<R> };
+	type Maker<K extends Kind, C, I extends boolean> = <A extends Shape = {}, R = unknown>(def: Def<C, A, R>) => FunctionDef<K, InferShape<A>, Awaited<R>> & { internal: I };
 	return {
-		query<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbReader<S>; auth: Auth }, args: InferShape<A>) => R | Promise<R> }) {
-			return { kind: "query", args: def.args && v.object(def.args), handler: def.handler } as FunctionDef<"query", InferShape<A>, Awaited<R>>;
-		},
-		mutation<A extends Shape = {}, R = unknown>(def: { args?: A; handler: (ctx: { db: DbWriter<S>; auth: Auth }, args: InferShape<A>) => R | Promise<R> }) {
-			return { kind: "mutation", args: def.args && v.object(def.args), handler: def.handler } as FunctionDef<"mutation", InferShape<A>, Awaited<R>>;
-		},
+		query: make("query", false) as Maker<"query", QueryCtx<S>, false>,
+		mutation: make("mutation", false) as Maker<"mutation", MutationCtx<S>, false>,
+		/** Can call outside services (fetch). Reads and writes data only through runQuery and runMutation. */
+		action: make("action", false) as Maker<"action", ActionCtx<S>, false>,
+		internalQuery: make("query", true) as Maker<"query", QueryCtx<S>, true>,
+		internalMutation: make("mutation", true) as Maker<"mutation", MutationCtx<S>, true>,
+		internalAction: make("action", true) as Maker<"action", ActionCtx<S>, true>,
+		/** A handler for an HTTP route (see httpRouter): gets the Request, returns a Response. */
+		httpAction: (handler: (ctx: ActionCtx<S>, req: Request) => Promise<Response>) => ({ kind: "http", handler }) as FunctionDef<"http", Request, Response>,
 	};
 }
 
@@ -161,6 +256,9 @@ const SYSTEM = ["_id", "_creationTime"];
 class Tx {
 	readonly reads = new Set<string>();
 	readonly writes = new Map<string, Write>();
+	/** Run inside the commit's transaction (scheduled jobs, file rows), and after it (deleting stored files). */
+	readonly onCommit: (() => void)[] = [];
+	readonly afterCommit: (() => Promise<void>)[] = [];
 	private engine: Engine;
 	private writable: boolean;
 	constructor(engine: Engine, writable: boolean) {
@@ -185,7 +283,7 @@ class Tx {
 	/** Reads a query plan: committed rows from SQLite (through the index when there is one), with this run's own writes laid over. */
 	select(plan: Plan, limit?: number, after?: unknown[]): { rows: Row[]; more: boolean } {
 		this.reads.add(plan.table);
-		const cols = [...plan.fields.map(col), "rowid"];
+		const cols = [...plan.fields.map((f) => col(f)), "rowid"];
 		const where = [plan.fields.length ? `tbl = '${plan.table}'` : "tbl = ?"]; // a literal lets SQLite use the index's WHERE
 		const params: unknown[] = plan.fields.length ? [] : [plan.table];
 		plan.eq.forEach((val, i) => { where.push(`${cols[i]} IS ?`); params.push(sqlValue(val)); });
@@ -219,9 +317,36 @@ class Tx {
 		return { rows: kept.map((x) => ({ ...x.doc, [KEY]: x.key })), more };
 	}
 
+	/** A full-text search: committed matches in FTS5's rank order, with this run's own writes laid over. */
+	search(plan: Plan, limit: number, offset: number): { rows: Row[]; more: boolean } {
+		const s = plan.search!;
+		this.reads.add(plan.table);
+		if (!s.terms.length) return { rows: [], more: false };
+		const fts = ftsName(plan.table, s.index, s.field);
+		const where = [`"${fts}" MATCH ?`];
+		const params: unknown[] = [matchQuery(s.terms)];
+		for (const [f, val] of s.eq) { where.push(`${col(f, "d.")} IS ?`); params.push(sqlValue(val)); }
+		const fetch = limit + 1;
+		const rows = this.engine.sql.exec(`SELECT d.id, d.created, d.body FROM "${fts}" JOIN _docs d ON d.rowid = "${fts}".rowid WHERE ${where.join(" AND ")} ORDER BY "${fts}".rank LIMIT ? OFFSET ?`, ...params, fetch, offset);
+		const fits = (doc: Row) => textMatches(doc[s.field], s.terms) && s.eq.every(([f, val]) => compareValues(sqlValue(doc[f]), sqlValue(val)) === 0);
+		const out: Row[] = [];
+		const seen = new Set<string>();
+		for (const r of rows.slice(0, limit)) {
+			const id = r.id as string;
+			seen.add(id);
+			const w = this.writes.get(id);
+			if (!w) out.push(this.toDoc(id, r.created as number, JSON.parse(r.body as string)));
+			else if (w.doc && fits(w.doc)) out.push(this.toDoc(id, w.created, w.doc));
+		}
+		// shortcut: documents written in this mutation (not yet indexed) come after the ranked ones, on the first page only.
+		if (offset === 0) for (const [id, w] of this.writes) if (w.table === plan.table && w.doc && !seen.has(id) && fits(w.doc)) out.push(this.toDoc(id, w.created, w.doc));
+		return { rows: out.slice(0, limit), more: rows.length > limit };
+	}
+
 	query = (table: string) => {
-		if (!(table in this.engine.schema)) throw new FunctionError(`There is no table called "${table}"`);
-		return builder(this, table, this.engine.schema[table].indexes ?? {}, { table, index: null, fields: [], eq: [], desc: false }, []);
+		const def = this.engine.schema[table];
+		if (!def) throw new FunctionError(`There is no table called "${table}"`);
+		return builder(this, table, def, { table, index: null, fields: [], eq: [], desc: false }, []);
 	};
 
 	private table(name: string) {
@@ -234,6 +359,7 @@ class Tx {
 	insert = async (table: string, value: Row) => {
 		const def = this.table(table);
 		assertValid(def.validator, value);
+		checkVectors(def, value);
 		const id = newId(table);
 		this.writes.set(id, { table, doc: { ...value }, isNew: true, created: Date.now() });
 		return id;
@@ -253,12 +379,14 @@ class Tx {
 		const next: Row = { ...body, ...fields };
 		for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
 		assertValid(def.validator, next);
+		checkVectors(def, next);
 		this.writes.set(id, { table: tableOf(id), doc: next, isNew, created });
 	};
 
 	replace = async (id: string, value: Row) => {
 		const def = this.table(tableOf(id));
 		assertValid(def.validator, value);
+		checkVectors(def, value);
 		const { created, isNew } = await this.existing(id);
 		this.writes.set(id, { table: tableOf(id), doc: { ...value }, isNew, created });
 	};
@@ -279,10 +407,16 @@ class Tx {
 		const sql = this.engine.sql;
 		sql.transaction(() => {
 			for (const [id, w] of this.writes) {
+				const def = this.engine.schema[w.table];
+				const aux = !!def && (Object.keys(def.searchIndexes ?? {}).length > 0 || Object.keys(def.vectorIndexes ?? {}).length > 0);
+				const rowid = () => sql.exec("SELECT rowid AS r FROM _docs WHERE id = ?", id)[0]?.r as number | undefined;
+				const before = aux && !w.isNew ? rowid() : undefined;
 				if (!w.doc) sql.exec("DELETE FROM _docs WHERE id = ?", id);
 				else if (w.isNew) sql.exec("INSERT INTO _docs (id, tbl, created, body) VALUES (?, ?, ?, ?)", id, w.table, w.created, JSON.stringify(w.doc));
 				else sql.exec("UPDATE _docs SET body = ? WHERE id = ?", JSON.stringify(w.doc), id);
+				if (aux) { const r = before ?? rowid(); if (r !== undefined) this.engine.indexAux(def, w.table, r, w.doc); }
 			}
+			for (const f of this.onCommit) f();
 		});
 		return new Set([...this.writes.values()].map((w) => w.table));
 	}
@@ -294,10 +428,18 @@ class Tx {
 type Plan = {
 	table: string; index: string | null; fields: string[]; eq: unknown[];
 	lower?: { op: ">" | ">="; value: unknown }; upper?: { op: "<" | "<="; value: unknown }; desc: boolean;
+	search?: { index: string; field: string; terms: string[]; eq: [string, unknown][] };
 };
+const MAX_SEARCH = 1024;
+function checkVectors(def: TableDef<any, any, any, any>, doc: Row) {
+	for (const [name, vi] of Object.entries((def.vectorIndexes ?? {}) as VectorIndexes)) {
+		try { checkVector(doc[vi.vectorField], vi.dimensions, `${vi.vectorField} (vector index "${name}")`); }
+		catch (e) { throw new FunctionError((e as Error).message); }
+	}
+}
 const KEY = "\u0000key"; // a result's sort key, kept on the row until it is handed out (no field name can start with \0)
 const NEW_ROWID = 2 ** 52; // documents inserted by this run sort after every committed one
-const col = (field: string) => `json_extract(body, '$.${field}')`;
+const col = (field: string, alias = "") => `json_extract(${alias}body, '$.${field}')`;
 // The fields are in the name, so changing an index's fields rebuilds it.
 const ixName = (table: string, index: string, fields: readonly string[]) => `_ix_${table}__${index}__${fields.join("_")}`;
 
@@ -375,73 +517,235 @@ function rangeBuilder(plan: Plan, fields: string[]) {
 	return r;
 }
 
-function builder(tx: Tx, table: string, indexes: Indexes, plan: Plan, keep: ((d: Row) => boolean)[]): QueryBuilder<any, any> {
+function searchBuilder(plan: Plan, def: SearchIndexDef) {
+	const s = plan.search!;
+	let searched = false;
+	const b: SearchFilter<Row> = {
+		search(field, query) {
+			if (searched) throw new FunctionError("withSearchIndex: only one search");
+			if (field !== def.searchField) throw new FunctionError(`withSearchIndex: this index searches "${def.searchField}"`);
+			if (typeof query !== "string") throw new FunctionError("withSearchIndex: the search must be text");
+			s.terms = termsOf(query).slice(0, MAX_TERMS);
+			searched = true;
+			return b;
+		},
+		eq(field, value) {
+			if (!def.filterFields.includes(field)) throw new FunctionError(`withSearchIndex: "${field}" is not a filter field of this index (${def.filterFields.join(", ") || "it has none"})`);
+			s.eq.push([field, value]);
+			return b;
+		},
+	};
+	return { b, done: () => searched };
+}
+
+function builder(tx: Tx, table: string, def: TableDef<any, any, any, any>, plan: Plan, keep: ((d: Row) => boolean)[]): QueryBuilder<any, any, any> {
 	const strip = (rows: Row[]) => rows.map(({ [KEY]: _k, ...doc }) => doc);
 	const filtered = (rows: Row[]) => keep.reduce((acc, k) => acc.filter(k), rows);
 	const take = async (n: number) => {
 		if (!Number.isInteger(n) || n < 0) throw new FunctionError("take needs a whole number");
+		if (plan.search) return strip(filtered(tx.search(plan, keep.length ? MAX_SEARCH : Math.min(n, MAX_SEARCH), 0).rows).slice(0, n));
 		// With filters, SQL can't know how many rows to read, so read them all and stop after n.
 		return strip(keep.length ? filtered(tx.select(plan).rows).slice(0, n) : tx.select(plan, n).rows);
 	};
+	const next = (p: Plan, k = keep) => builder(tx, table, def, p, k);
 	return {
 		withIndex(name, range) {
-			if (plan.index) throw new FunctionError("withIndex can only be used once");
-			const fields = indexes[name];
+			if (plan.index || plan.search) throw new FunctionError("Use one withIndex or withSearchIndex per query");
+			const fields = (def.indexes ?? {})[name];
 			if (!fields) throw new FunctionError(`"${table}" has no index called "${name}"`);
-			const next: Plan = { ...plan, index: name, fields: [...fields], eq: [] };
-			range?.(rangeBuilder(next, [...fields]) as never);
-			return builder(tx, table, indexes, next, keep);
+			const p: Plan = { ...plan, index: name, fields: [...fields], eq: [] };
+			range?.(rangeBuilder(p, [...fields]) as never);
+			return next(p);
 		},
-		filter: (k) => builder(tx, table, indexes, plan, [...keep, k as (d: Row) => boolean]),
-		order: (d) => builder(tx, table, indexes, { ...plan, desc: d === "desc" }, keep),
-		collect: async () => strip(filtered(tx.select(plan).rows)),
+		withSearchIndex(name, search) {
+			if (plan.index || plan.search) throw new FunctionError("Use one withIndex or withSearchIndex per query");
+			const si = (def.searchIndexes ?? {})[name] as SearchIndexDef | undefined;
+			if (!si) throw new FunctionError(`"${table}" has no search index called "${name}"`);
+			const p: Plan = { ...plan, search: { index: name, field: si.searchField, terms: [], eq: [] } };
+			const { b, done } = searchBuilder(p, si);
+			search(b as never);
+			if (!done()) throw new FunctionError("withSearchIndex needs a search(field, text)");
+			return next(p);
+		},
+		filter: (k) => next(plan, [...keep, k as (d: Row) => boolean]),
+		order(d) {
+			if (plan.search) throw new FunctionError("Search results come best match first; they can't be reordered");
+			return next({ ...plan, desc: d === "desc" });
+		},
+		collect: async () => strip(filtered(plan.search ? tx.search(plan, MAX_SEARCH, 0).rows : tx.select(plan).rows)),
 		take,
 		first: async () => (await take(1))[0] ?? null,
 		async paginate({ numItems, cursor }) {
 			if (!Number.isInteger(numItems) || numItems < 1 || numItems > 1000) throw new FunctionError("numItems must be a whole number from 1 to 1000");
+			if (plan.search) {
+				const offset = cursor ? decodeSearchCursor(cursor, plan) : 0;
+				const { rows, more } = tx.search(plan, Math.min(numItems, MAX_SEARCH - offset), offset);
+				const end = offset + rows.length;
+				return { page: strip(filtered(rows)), isDone: !more || end >= MAX_SEARCH, continueCursor: encodeSearchCursor(plan, end) };
+			}
 			const { rows, more } = tx.select(plan, numItems, cursor ? decodeCursor(cursor, plan) : undefined);
 			const last = rows.at(-1)?.[KEY] as unknown[] | undefined;
 			return { page: strip(filtered(rows)), isDone: !more, continueCursor: last ? encodeCursor(plan.index, last) : cursor ?? null };
 		},
 	};
 }
+// Search pages continue by position in the ranking (shortcut: a document added between pages can shift one along).
+const encodeSearchCursor = (plan: Plan, offset: number) => btoa(JSON.stringify({ s: plan.search!.index, o: offset }));
+function decodeSearchCursor(cursor: string, plan: Plan) {
+	try {
+		const c = JSON.parse(atob(cursor)) as { s: string; o: number };
+		if (c.s === plan.search!.index && Number.isInteger(c.o) && c.o >= 0) return c.o;
+	} catch { /* below */ }
+	throw new FunctionError("That cursor belongs to a different query");
+}
 
 export type Result = { value: unknown } | { error: string };
 type Sub = { name: string; args: unknown; caller: Caller; tables: Set<string>; last?: string; result?: Result; listeners: Set<(r: Result) => void> };
 
+/** Where stored files live: an R2 bucket in production, a Map in tests. Keys are storage ids. */
+export interface FileStore {
+	put(key: string, body: Blob | ArrayBuffer | string | ReadableStream, contentType?: string): Promise<{ size: number }>;
+	get(key: string): Promise<Blob | null>;
+	delete(key: string): Promise<void>;
+}
+export type EngineOptions = {
+	files?: FileStore;
+	/** Values from the worker's environment (vars and secrets) that functions see in ctx.env. */
+	env?: Record<string, string>;
+	crons?: CronSpec[];
+	/** Called when the next due job changes, with its time (or null for none): the Durable Object sets its alarm. */
+	onSchedule?: (at: number | null) => void;
+	now?: () => number;
+};
+export type Job = { id: string; at: number; name: string; args: Record<string, unknown>; kind: string;
+	state: "pending" | "inProgress" | "success" | "failed" | "canceled"; cron: string | null; error: string | null; finished: number | null };
+export type LogEntry = { at: number; name: string; kind: string; ms: number; error?: string };
+
+const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function sameText(a: string, b: string) {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	return diff === 0;
+}
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
 export class Engine {
 	private lock: Promise<unknown> = Promise.resolve();
 	private subs = new Map<string, Sub>();
+	private alarmAt: number | null | undefined;
 
 	readonly sql: Sql;
 	/** Tables from code plus tables defined as data. Code wins on a name clash. */
 	schema: Schema;
 	readonly functions: Record<string, unknown>;
 	private code: Schema;
+	private opts: EngineOptions;
+	/** Successful queries, newest last: kept in memory only (they are the hot path; a row each would double their cost). */
+	private queryLogs: LogEntry[] = [];
+	/** The project's public address, for file URLs. Learned from requests and remembered. */
+	origin = "";
 
-	constructor(sql: Sql, schema: Schema, functions: Record<string, unknown>) {
+	constructor(sql: Sql, schema: Schema, functions: Record<string, unknown>, opts: EngineOptions = {}) {
 		this.sql = sql;
 		this.code = schema;
 		this.functions = functions;
+		this.opts = opts;
 		sql.exec("CREATE TABLE IF NOT EXISTS _docs (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL)");
 		sql.exec("CREATE INDEX IF NOT EXISTS _docs_tbl ON _docs (tbl)");
 		sql.exec("CREATE TABLE IF NOT EXISTS _tables (name TEXT PRIMARY KEY, fields TEXT NOT NULL)");
 		sql.exec("CREATE TABLE IF NOT EXISTS _settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS _jobs (id TEXT PRIMARY KEY, at INTEGER NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, cron TEXT, spec TEXT, error TEXT, finished INTEGER)");
+		sql.exec("CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, at)");
+		sql.exec("CREATE TABLE IF NOT EXISTS _files (id TEXT PRIMARY KEY, size INTEGER NOT NULL, type TEXT, created INTEGER NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS _logs (at INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, ms INTEGER NOT NULL, error TEXT)");
 		this.schema = this.loadSchema();
 		this.syncIndexes(schema);
+		this.origin = this.setting("origin", "");
+		this.recoverJobs();
+		this.syncCrons();
+		this.wake();
 	}
 
-	/** One partial expression index per declared index; indexes no longer declared are dropped. */
+	private now() {
+		return this.opts.now?.() ?? Date.now();
+	}
+
+	/** Brings SQLite in line with the declared indexes: B-tree indexes, FTS5 tables and vector tables. New ones are filled from existing documents. */
 	private syncIndexes(schema: Schema) {
 		const want = new Map<string, string>();
-		for (const [table, def] of Object.entries(schema)) for (const [name, fields] of Object.entries((def.indexes ?? {}) as Indexes)) {
-			if (!IDENT.test(table)) throw new Error(`Table "${table}" has an index, so its name must use only letters, numbers and _`);
-			const sqlName = ixName(table, name, fields);
-			want.set(sqlName, `CREATE INDEX IF NOT EXISTS "${sqlName}" ON _docs (${fields.map(col).join(", ")}) WHERE tbl = '${table}'`);
+		const aux = new Map<string, { ddl: string; fill: () => void }>();
+		for (const [table, def] of Object.entries(schema)) {
+			const named = Object.keys(def.indexes ?? {}).length + Object.keys(def.searchIndexes ?? {}).length + Object.keys(def.vectorIndexes ?? {}).length;
+			if (named && !IDENT.test(table)) throw new Error(`Table "${table}" has an index, so its name must use only letters, numbers and _`);
+			for (const [name, fields] of Object.entries((def.indexes ?? {}) as Indexes)) {
+				const sqlName = ixName(table, name, fields);
+				want.set(sqlName, `CREATE INDEX IF NOT EXISTS "${sqlName}" ON _docs (${fields.map((f) => col(f)).join(", ")}) WHERE tbl = '${table}'`);
+			}
+			for (const [name, si] of Object.entries((def.searchIndexes ?? {}) as SearchIndexes)) {
+				const t = ftsName(table, name, si.searchField);
+				aux.set(t, { ddl: `CREATE VIRTUAL TABLE "${t}" USING fts5(body, tokenize = 'unicode61 remove_diacritics 2')`,
+					fill: () => this.sql.exec(`INSERT INTO "${t}" (rowid, body) SELECT rowid, ${col(si.searchField)} FROM _docs WHERE tbl = ? AND json_type(body, '$.${si.searchField}') = 'text'`, table) });
+			}
+			for (const [name, vi] of Object.entries((def.vectorIndexes ?? {}) as VectorIndexes)) {
+				const t = vecName(table, name, vi);
+				aux.set(t, { ddl: `CREATE TABLE "${t}" (rowid INTEGER PRIMARY KEY, v BLOB NOT NULL)`,
+					fill: () => { for (const r of this.sql.exec("SELECT rowid AS r, body FROM _docs WHERE tbl = ?", table)) this.putVector(t, r.r as number, (JSON.parse(r.body as string) as Row)[vi.vectorField]); } });
+			}
 		}
 		for (const r of this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '\\_ix\\_%' ESCAPE '\\'"))
 			if (!want.has(r.name as string)) this.sql.exec(`DROP INDEX "${r.name as string}"`);
 		for (const ddl of want.values()) this.sql.exec(ddl);
+		// FTS5 keeps shadow tables next to each search table; only the virtual table itself is ours to drop.
+		const have = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND ((name LIKE '\\_fts\\_%' ESCAPE '\\' AND sql LIKE 'CREATE VIRTUAL TABLE%') OR name LIKE '\\_vec\\_%' ESCAPE '\\')").map((r) => r.name as string);
+		this.sql.transaction(() => {
+			for (const t of have) if (!aux.has(t)) this.sql.exec(`DROP TABLE "${t}"`);
+			for (const [t, a] of aux) if (!have.includes(t)) { this.sql.exec(a.ddl); a.fill(); }
+		});
+	}
+
+	/** Keeps a document's search and vector entries in step with it (called inside the commit's transaction). */
+	indexAux(def: TableDef<any, any, any, any>, table: string, rowid: number, doc: Row | null) {
+		for (const [name, si] of Object.entries((def.searchIndexes ?? {}) as SearchIndexes)) {
+			const t = ftsName(table, name, si.searchField);
+			this.sql.exec(`DELETE FROM "${t}" WHERE rowid = ?`, rowid);
+			const text = doc?.[si.searchField];
+			if (typeof text === "string") this.sql.exec(`INSERT INTO "${t}" (rowid, body) VALUES (?, ?)`, rowid, text);
+		}
+		for (const [name, vi] of Object.entries((def.vectorIndexes ?? {}) as VectorIndexes)) {
+			const t = vecName(table, name, vi);
+			this.sql.exec(`DELETE FROM "${t}" WHERE rowid = ?`, rowid);
+			this.putVector(t, rowid, doc?.[vi.vectorField]);
+		}
+	}
+
+	private putVector(t: string, rowid: number, value: unknown) {
+		if (!Array.isArray(value)) return;
+		const n = normalize(value as number[]);
+		if (n) this.sql.exec(`INSERT INTO "${t}" (rowid, v) VALUES (?, ?)`, rowid, new Uint8Array(n.buffer));
+	}
+
+	/** The documents nearest to a vector by cosine similarity, best first. Reads committed data. */
+	vectorSearch(table: string, index: string, q: { vector: number[]; limit?: number; filter?: (b: VectorFilter<Row>) => VectorFilterExpr }) {
+		const vi = (this.schema[table]?.vectorIndexes ?? {})[index] as VectorIndexDef | undefined;
+		if (!vi) throw new FunctionError(`"${table}" has no vector index called "${index}"`);
+		try { checkVector(q?.vector, vi.dimensions, "vector"); } catch (e) { throw new FunctionError((e as Error).message); }
+		const limit = q.limit ?? 10;
+		if (!Number.isInteger(limit) || limit < 1 || limit > 256) throw new FunctionError("limit must be a whole number from 1 to 256");
+		const query = normalize(q.vector);
+		if (!query) throw new FunctionError("The search vector can't be all zeros");
+		const b: VectorFilter<Row> = {
+			eq: (field, value) => {
+				if (!vi.filterFields.includes(field)) throw new FunctionError(`vectorSearch: "${field}" is not a filter field of "${index}" (${vi.filterFields.join(", ") || "it has none"})`);
+				return { sql: `${col(field, "d.")} IS ?`, params: [sqlValue(value)] };
+			},
+			or: (...xs) => (xs.length ? { sql: `(${xs.map((x) => x.sql).join(" OR ")})`, params: xs.flatMap((x) => x.params) } : { sql: "0", params: [] }),
+		};
+		const f = q.filter?.(b);
+		const t = vecName(table, index, vi);
+		// shortcut: scores every vector that passes the filter (fast to tens of thousands per table); move bigger tables to Cloudflare Vectorize.
+		const rows = this.sql.exec(`SELECT d.id AS id, x.v AS v FROM "${t}" x JOIN _docs d ON d.rowid = x.rowid${f ? ` WHERE ${f.sql}` : ""}`, ...(f?.params ?? []));
+		return rows.map((r) => ({ _id: r.id as string, _score: dot(query, toF32(r.v)) })).sort((a, b2) => b2._score - a._score).slice(0, limit);
 	}
 
 	private loadSchema(): Schema {
@@ -487,57 +791,334 @@ export class Engine {
 		});
 	}
 
-	private fn(name: string, kind?: "query" | "mutation"): FunctionDef {
+	// ---- Functions ----
+
+	private fn(name: string, kind?: Kind): FunctionDef {
 		const f = (this.functions[name] ?? builtins[name]) as FunctionDef | undefined;
-		if (!f || typeof f !== "object" || !("handler" in f) || (f.kind !== "query" && f.kind !== "mutation")) throw new FunctionError(`There is no function called "${name}"`);
-		if (kind && f.kind !== kind) throw new FunctionError(`"${name}" is a ${f.kind}, not a ${kind}`);
+		if (!f || typeof f !== "object" || !("handler" in f) || !(f.kind === "query" || f.kind === "mutation" || f.kind === "action")) throw new FunctionError(`There is no function called "${name}"`);
+		if (kind && f.kind !== kind) throw new FunctionError(`"${name}" is a${f.kind === "action" ? "n" : ""} ${f.kind}, not a${kind === "action" ? "n" : ""} ${kind}`);
 		return f;
 	}
 
-	/** Lists the functions a client may call, for the admin panel. */
+	/** A function the caller may run: internal ones only from inside (other functions, jobs) or by the owner. */
+	private callable(name: string, kind: Kind | undefined, caller: Caller, inner: boolean) {
+		const f = this.fn(name, kind);
+		if (f.internal && !inner && !caller.admin) throw new FunctionError(`There is no function called "${name}"`);
+		return f;
+	}
+
+	/** Lists the functions, for the admin panel. */
 	listFunctions() {
 		return Object.entries({ ...builtins, ...this.functions }).flatMap(([name, f]) => {
-			const k = (f as FunctionDef)?.kind;
-			return k === "query" || k === "mutation" ? [{ name, kind: k }] : [];
+			const d = f as FunctionDef;
+			return d?.kind === "query" || d?.kind === "mutation" || d?.kind === "action" ? [{ name, kind: d.kind, ...(d.internal ? { internal: true } : {}) }] : [];
 		});
 	}
 
-	private async exec(name: string, args: unknown, kind: "query" | "mutation" | undefined, caller: Caller) {
-		const f = this.fn(name, kind);
+	private async logged<T>(name: string, kind: string, run: () => Promise<T>): Promise<T> {
+		const start = Date.now();
+		let error: string | undefined;
+		try { return await run(); }
+		catch (e) { error = e instanceof Error ? e.message : String(e); throw e; }
+		finally {
+			const ms = Date.now() - start;
+			if (kind === "query" && error === undefined) {
+				this.queryLogs.push({ at: start, name, kind, ms });
+				if (this.queryLogs.length > 1000) this.queryLogs.splice(0, this.queryLogs.length - 1000);
+			} else {
+				this.sql.exec("INSERT INTO _logs (at, name, kind, ms, error) VALUES (?, ?, ?, ?, ?)", start, name, kind, ms, error ?? null);
+				this.sql.exec("DELETE FROM _logs WHERE rowid <= (SELECT MAX(rowid) - 1000 FROM _logs)");
+			}
+		}
+	}
+
+	/** The last 1000 runs, newest first: mutations, actions, HTTP calls and every error survive restarts; successful queries don't. */
+	logs(): LogEntry[] {
+		const stored = this.sql.exec("SELECT at, name, kind, ms, error FROM _logs ORDER BY rowid DESC LIMIT 1000")
+			.map((r) => ({ at: r.at as number, name: r.name as string, kind: r.kind as string, ms: r.ms as number, ...(r.error === null ? {} : { error: r.error as string }) }));
+		return [...stored, ...this.queryLogs].sort((a, b) => b.at - a.at).slice(0, 1000);
+	}
+
+	envVars(): Env {
+		const { ADMIN_KEY: _hidden, ...fromWorker } = this.opts.env ?? {};
+		return Object.freeze({ ...fromWorker, ...this.setting<Record<string, string>>("env", {}) });
+	}
+
+	private storageReader(): StorageReader {
+		return { getUrl: async (id) => this.fileUrl(id), getMetadata: async (id) => this.fileMeta(id) };
+	}
+
+	private scheduler(add: (write: () => void) => void): Scheduler {
+		const plan = (at: number, name: string, args: Record<string, unknown> = {}) => {
+			const f = this.fn(name);
+			if (f.args) assertValid(f.args, args);
+			if (!Number.isFinite(at)) throw new FunctionError("Give the time as milliseconds (or a Date)");
+			const id = newId("_scheduled_functions");
+			add(() => this.sql.exec("INSERT INTO _jobs (id, at, name, args, kind, state) VALUES (?, ?, ?, ?, ?, 'pending')", id, at, name, JSON.stringify(args), f.kind));
+			return id as Id<"_scheduled_functions">;
+		};
+		return {
+			runAfter: async (ms, name, args) => plan(this.now() + Math.max(0, Number(ms)), name, args),
+			runAt: async (time, name, args) => plan(+time, name, args),
+			cancel: async (id) => add(() => this.sql.exec("UPDATE _jobs SET state = 'canceled', finished = ? WHERE id = ? AND state = 'pending'", this.now(), id)),
+		};
+	}
+
+	private async exec(name: string, args: unknown, kind: "query" | "mutation" | undefined, caller: Caller, inner = false) {
+		const f = this.callable(name, kind, caller, inner);
+		if (f.kind === "action") throw new FunctionError(`"${name}" is an action: run it with runAction, or the client's action()`);
 		const a = args ?? {};
 		if (f.args) assertValid(f.args, a);
 		if (!(name in this.functions) && name in builtins && !caller.admin) this.checkPublicRead(a as { table?: string; id?: string }); // built-ins read raw tables
 		const tx = new Tx(this, f.kind === "mutation");
 		const auth: Auth = { getUserIdentity: async () => caller.identity };
-		const value = await f.handler({ db: tx.db(), auth }, a);
+		const ctx = f.kind === "mutation"
+			? { db: tx.db(), auth, env: this.envVars(), scheduler: this.scheduler((w) => tx.onCommit.push(w)), storage: {
+				...this.storageReader(),
+				generateUploadUrl: () => this.uploadUrl(),
+				delete: async (id: string) => {
+					const store = this.files();
+					if (!this.fileRow(id)) return;
+					tx.onCommit.push(() => this.sql.exec("DELETE FROM _files WHERE id = ?", id));
+					tx.afterCommit.push(() => store.delete(id));
+				},
+			} satisfies StorageWriter }
+			: { db: tx.db(), auth, env: this.envVars(), storage: this.storageReader() };
+		const value = await f.handler(ctx, a);
 		return { value: value === undefined ? null : value, tx, kind: f.kind };
 	}
 
-	async query(name: string, args?: unknown, caller: Caller = ANONYMOUS) {
-		return (await this.exec(name, args, "query", caller)).value;
+	query(name: string, args?: unknown, caller: Caller = ANONYMOUS, inner = false) {
+		return this.logged(name, "query", async () => (await this.exec(name, args, "query", caller, inner)).value);
 	}
 
 	/** Runs a mutation after every earlier one has finished, then updates the live queries it affects. */
-	mutation(name: string, args?: unknown, caller: Caller = ANONYMOUS) {
-		return this.write(async () => {
-			const { value, tx } = await this.exec(name, args, "mutation", caller);
-			return { value, tables: tx.commit() };
+	mutation(name: string, args?: unknown, caller: Caller = ANONYMOUS, inner = false, alsoCommit?: () => void) {
+		return this.logged(name, "mutation", () => this.write(async () => {
+			const { value, tx } = await this.exec(name, args, "mutation", caller, inner);
+			if (alsoCommit) tx.onCommit.push(alsoCommit);
+			return { value, tables: tx.commit(), after: tx.afterCommit };
+		}));
+	}
+
+	/** Runs an action: not a transaction, may call outside services, reaches data through runQuery and runMutation. */
+	action(name: string, args?: unknown, caller: Caller = ANONYMOUS, inner = false): Promise<unknown> {
+		return this.logged(name, "action", async () => {
+			const f = this.callable(name, "action", caller, inner);
+			const a = args ?? {};
+			if (f.args) assertValid(f.args, a);
+			const value = await f.handler(this.actionCtx(caller), a);
+			return value === undefined ? null : value;
 		});
 	}
 
-	/** Runs either kind; used by the admin panel's function runner. */
-	async run(name: string, args?: unknown, caller: Caller = { identity: null, admin: true }) {
-		return this.fn(name).kind === "query" ? this.query(name, args, caller) : this.mutation(name, args, caller);
+	/** What an action or HTTP route handler gets. */
+	actionCtx(caller: Caller): ActionCtx<any> {
+		return {
+			auth: { getUserIdentity: async () => caller.identity },
+			runQuery: (n, a) => this.query(n, a, caller, true) as Promise<any>,
+			runMutation: (n, a) => this.mutation(n, a, caller, true) as Promise<any>,
+			runAction: (n, a) => this.action(n, a, caller, true) as Promise<any>,
+			scheduler: this.scheduler((w) => { w(); this.wake(); }),
+			storage: {
+				...this.storageReader(),
+				generateUploadUrl: () => this.uploadUrl(),
+				delete: (id) => this.deleteFile(id),
+				store: (file, type) => this.storeFile(file, type),
+				get: (id) => this.getFile(id),
+			},
+			env: this.envVars(),
+			vectorSearch: async (table, index, q) => this.vectorSearch(table, index, q as never) as never,
+		};
 	}
 
-	private write<T>(body: () => Promise<{ value: T; tables: Set<string> }>): Promise<T> {
+	/** Runs an HTTP route's handler. */
+	http(path: string, handler: FunctionDef<"http">, req: Request, caller: Caller): Promise<Response> {
+		return this.logged(`${req.method} ${path}`, "http", async () => {
+			const res = await handler.handler(this.actionCtx(caller), req);
+			if (!(res instanceof Response)) throw new FunctionError(`The handler for ${req.method} ${path} must return a Response`);
+			return res;
+		});
+	}
+
+	/** Runs any kind; used by the admin panel's function runner. */
+	async run(name: string, args?: unknown, caller: Caller = { identity: null, admin: true }) {
+		const kind = this.fn(name).kind;
+		return kind === "query" ? this.query(name, args, caller) : kind === "mutation" ? this.mutation(name, args, caller) : this.action(name, args, caller);
+	}
+
+	private write<T>(body: () => Promise<{ value: T; tables: Set<string>; after?: (() => Promise<void>)[] }>): Promise<T> {
 		const next = this.lock.then(async () => {
-			const { value, tables } = await body();
+			const { value, tables, after } = await body();
+			this.wake();
 			await this.refresh(tables);
+			for (const f of after ?? []) await f().catch((e) => console.error(e));
 			return value;
 		});
 		this.lock = next.catch(() => {});
 		return next;
+	}
+
+	// ---- Scheduled jobs and crons ----
+
+	/** After a restart mid-job: queries and mutations never committed, so they run again; an action may have done part of its work, so it doesn't. */
+	private recoverJobs() {
+		this.sql.exec("UPDATE _jobs SET state = 'pending' WHERE state = 'inProgress' AND kind != 'action'");
+		this.sql.exec("UPDATE _jobs SET state = 'failed', error = 'Stopped by a restart', finished = ? WHERE state = 'inProgress' AND kind = 'action'", this.now());
+	}
+
+	/** One pending job per cron. A cron that changed or was removed loses its pending job. */
+	private syncCrons() {
+		const crons = this.opts.crons ?? [];
+		for (const c of crons) {
+			const f = this.fn(c.fn); // a cron for a missing function fails at deploy, not at its first run
+			if (f.args) assertValid(f.args, c.args);
+		}
+		const want = new Map(crons.map((c) => [c.name, JSON.stringify(c)]));
+		for (const r of this.sql.exec("SELECT id, cron, spec FROM _jobs WHERE cron IS NOT NULL AND state = 'pending'"))
+			if (want.get(r.cron as string) !== r.spec) this.sql.exec("DELETE FROM _jobs WHERE id = ?", r.id);
+		const planned = new Set(this.sql.exec("SELECT cron FROM _jobs WHERE cron IS NOT NULL AND state IN ('pending', 'inProgress')").map((r) => r.cron as string));
+		for (const c of crons) if (!planned.has(c.name)) this.planCron(c);
+	}
+
+	private planCron(c: CronSpec) {
+		this.sql.exec("INSERT INTO _jobs (id, at, name, args, kind, state, cron, spec) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+			newId("_scheduled_functions"), nextRun(c.schedule, this.now()), c.fn, JSON.stringify(c.args), this.fn(c.fn).kind, c.name, JSON.stringify(c));
+	}
+
+	/** Tells the host when the next job is due, only when that changes (setting an alarm isn't free). */
+	private wake() {
+		const at = (this.sql.exec("SELECT MIN(at) AS at FROM _jobs WHERE state = 'pending'")[0]?.at as number | null | undefined) ?? null;
+		if (at === this.alarmAt) return;
+		this.alarmAt = at;
+		this.opts.onSchedule?.(at);
+	}
+
+	/** Runs every job that is due (up to 100 at a time; the alarm comes straight back for more). The Durable Object calls this from its alarm. */
+	async runDue() {
+		const now = this.now();
+		this.sql.exec("DELETE FROM _jobs WHERE finished IS NOT NULL AND finished < ?", now - 7 * 86_400_000);
+		const due = this.sql.exec("SELECT id, name, args, kind, cron FROM _jobs WHERE state = 'pending' AND at <= ? ORDER BY at LIMIT 100", now);
+		const actions: Promise<void>[] = [];
+		for (const j of due) {
+			const id = j.id as string, name = j.name as string, args = JSON.parse(j.args as string) as Record<string, unknown>;
+			const done = (error?: string) => void this.sql.exec("UPDATE _jobs SET state = ?, error = ?, finished = ? WHERE id = ?", error === undefined ? "success" : "failed", error ?? null, this.now(), id);
+			const fail = (e: unknown) => {
+				if (!(e instanceof FunctionError || e instanceof ValidationError)) console.error(e);
+				done(e instanceof Error ? e.message : String(e));
+			};
+			this.sql.exec("UPDATE _jobs SET state = 'inProgress' WHERE id = ?", id);
+			const cron = j.cron ? this.opts.crons?.find((c) => c.name === j.cron) : undefined;
+			if (cron) this.planCron(cron);
+			try {
+				if (j.kind === "mutation") await this.mutation(name, args, ANONYMOUS, true, () => done()); // marked done in its own commit
+				else if (j.kind === "query") { await this.query(name, args, ANONYMOUS, true); done(); }
+				else actions.push(this.action(name, args, ANONYMOUS, true).then(() => done(), fail));
+			} catch (e) { fail(e); }
+		}
+		await Promise.all(actions);
+		this.alarmAt = undefined; // the alarm that called us has fired: always set the next one
+		this.wake();
+	}
+
+	/** Recent jobs and the crons, for the admin panel. */
+	jobs() {
+		const jobs = this.sql.exec("SELECT id, at, name, args, kind, state, cron, error, finished FROM _jobs ORDER BY at DESC LIMIT 200")
+			.map((r) => ({ ...r, args: JSON.parse(r.args as string) }) as Job);
+		const crons = (this.opts.crons ?? []).map((c) => ({ name: c.name, fn: c.fn, schedule: "every" in c.schedule ? `every ${c.schedule.every / 1000}s` : c.schedule.cron }));
+		return { jobs, crons };
+	}
+
+	cancelJob(id: string) {
+		this.sql.exec("UPDATE _jobs SET state = 'canceled', finished = ? WHERE id = ? AND state = 'pending'", this.now(), id);
+		this.wake();
+	}
+
+	// ---- Files (R2) ----
+
+	private files(): FileStore {
+		if (!this.opts.files) throw new FunctionError("File storage is off: bind an R2 bucket as FILES in wrangler.jsonc");
+		return this.opts.files;
+	}
+
+	setOrigin(origin: string) {
+		if (origin && origin !== this.origin) { this.origin = origin; this.saveSetting("origin", origin); }
+	}
+
+	private fileRow(id: unknown) {
+		return this.sql.exec("SELECT id, size, type, created FROM _files WHERE id = ?", String(id))[0];
+	}
+
+	fileMeta(id: unknown): FileMetadata | null {
+		const r = this.fileRow(id);
+		return r ? { _id: r.id as Id<"_storage">, _creationTime: r.created as number, size: r.size as number, contentType: (r.type as string | null) ?? null } : null;
+	}
+
+	fileUrl(id: unknown) {
+		return this.fileRow(id) ? `${this.origin}/api/storage/${encodeURIComponent(String(id))}` : null;
+	}
+
+	async storeFile(file: Blob | ArrayBuffer | string | ReadableStream, type?: string | null) {
+		const store = this.files();
+		const id = newId("_storage") as Id<"_storage">;
+		const contentType = type || (typeof Blob !== "undefined" && file instanceof Blob && file.type ? file.type : null);
+		const { size } = await store.put(id, file, contentType ?? undefined);
+		this.sql.exec("INSERT INTO _files (id, size, type, created) VALUES (?, ?, ?, ?)", id, size, contentType, this.now());
+		return id;
+	}
+
+	async getFile(id: unknown) {
+		return this.fileRow(id) ? this.files().get(String(id)) : null;
+	}
+
+	async deleteFile(id: unknown) {
+		const store = this.files();
+		if (!this.fileRow(id)) return;
+		this.sql.exec("DELETE FROM _files WHERE id = ?", String(id));
+		await store.delete(String(id));
+	}
+
+	listFiles(limit = 200) {
+		return this.sql.exec("SELECT id, size, type, created FROM _files ORDER BY created DESC LIMIT ?", limit)
+			.map((r) => ({ _id: r.id, _creationTime: r.created, size: r.size, contentType: r.type, url: this.fileUrl(r.id) }));
+	}
+
+	private async sign(text: string) {
+		let secret = this.setting<string>("fileSecret", "");
+		if (!secret) { secret = b64url(crypto.getRandomValues(new Uint8Array(32))); this.saveSetting("fileSecret", secret); }
+		const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+		return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text))));
+	}
+
+	/** A signed address, good for an hour, that accepts one POSTed file. */
+	async uploadUrl() {
+		this.files();
+		const exp = this.now() + 3_600_000;
+		return `${this.origin}/api/storage/upload?token=${exp}.${await this.sign(`upload:${exp}`)}`;
+	}
+
+	async upload(token: string | null, body: Blob | ArrayBuffer | string | ReadableStream, type: string | null) {
+		const [exp, sig] = String(token ?? "").split(".");
+		if (!(Number(exp) > this.now()) || !sig || !sameText(sig, await this.sign(`upload:${exp}`))) throw new FunctionError("This upload address has expired or isn't valid. Ask for a new one.");
+		return this.storeFile(body, type);
+	}
+
+	// ---- Environment variables ----
+
+	envInfo() {
+		return { values: this.setting<Record<string, string>>("env", {}), fromWorker: Object.keys(this.opts.env ?? {}).filter((k) => k !== "ADMIN_KEY").sort() };
+	}
+
+	setEnv(values: unknown) {
+		if (!values || typeof values !== "object" || Array.isArray(values)) throw new FunctionError("env must be an object of NAME → text");
+		const entries = Object.entries(values as Record<string, unknown>);
+		if (entries.length > 100) throw new FunctionError("At most 100 environment variables");
+		for (const [k, val] of entries) {
+			if (!ENV_NAME.test(k) || k === "ADMIN_KEY") throw new FunctionError(`"${k}" isn't a usable name: letters, numbers and _ (not ADMIN_KEY)`);
+			if (typeof val !== "string" || val.length > 8192) throw new FunctionError(`${k} must be text, at most 8 KB`);
+		}
+		this.saveSetting("env", Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b))));
+		return this.envInfo();
 	}
 
 	// ---- Live queries ----
@@ -562,7 +1143,7 @@ export class Engine {
 	private async recompute(sub: Sub) {
 		let result: Result;
 		try {
-			const { value, tx } = await this.exec(sub.name, sub.args, "query", sub.caller);
+			const { value, tx } = await this.logged(sub.name, "query", () => this.exec(sub.name, sub.args, "query", sub.caller));
 			sub.tables = tx.reads;
 			result = { value };
 		} catch (e) {

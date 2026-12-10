@@ -91,6 +91,110 @@ export const top = query({
 
 `withIndex` takes `eq` on the index's fields in order, then at most one lower bound (`gt`, `gte`) and one upper bound (`lt`, `lte`) on the next field. `paginate` returns `{ page, isDone, continueCursor }`; pass `continueCursor` back to get the next page. Documents with a missing field sort first. Changing an index's fields rebuilds it; removing it drops it.
 
+## Full-text search
+
+Add a search index over one text field, with optional fields to filter on exactly. Results come best match first, update live like any query, and include documents the current mutation just wrote. Any word may match; the last one also matches as a prefix, so results appear while someone types.
+
+```ts
+messages: defineTable({ body: v.string(), channel: v.string() })
+	.searchIndex("search_body", { searchField: "body", filterFields: ["channel"] }),
+
+ctx.db.query("messages")
+	.withSearchIndex("search_body", (q) => q.search("body", "hello hi").eq("channel", "#general"))
+	.take(10);
+```
+
+It runs on SQLite's FTS5 inside the project's Durable Object, written in the same transaction as the documents. `.filter`, `.take`, `.collect` (up to 1024 results) and `.paginate` all work.
+
+## Vector search
+
+Store embeddings in a field and add a vector index. Search it from an action, usually right after creating an embedding for the user's text:
+
+```ts
+foods: defineTable({ description: v.string(), cuisine: v.string(), embedding: v.array(v.number()) })
+	.vectorIndex("by_embedding", { vectorField: "embedding", dimensions: 1536, filterFields: ["cuisine"] }),
+
+export const similarFoods = action({
+	args: { text: v.string() },
+	handler: async (ctx, { text }) => {
+		const vector = await embed(text, ctx.env.OPENAI_API_KEY);      // any embeddings API
+		const hits = await ctx.vectorSearch("foods", "by_embedding", {
+			vector, limit: 16, filter: (q) => q.or(q.eq("cuisine", "French"), q.eq("cuisine", "Indian")),
+		});
+		return hits;                                                   // [{ _id, _score }], best first; _score is cosine, -1 to 1
+	},
+});
+```
+
+Vectors are checked on write (wrong length is refused) and searchable as soon as the mutation commits. Each search scores every vector that passes the filter: fast up to tens of thousands per table.
+
+## Actions, internal functions and HTTP routes
+
+An **action** can call outside services with `fetch`. It isn't a transaction: it reads and writes through `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`, each its own transaction, as the same caller. Clients run actions with `db.action(name, args)` (React: `useAction`).
+
+`internalQuery`, `internalMutation` and `internalAction` can't be called from outside: only by other functions, the scheduler, crons, HTTP routes and the owner (dashboard, MCP). The client's types leave them out.
+
+**HTTP routes** are your own endpoints, served from the project's address (webhooks, downloads):
+
+```ts
+// functions.ts
+export const razorpayWebhook = httpAction(async (ctx, req) => {
+	const event = await req.json();
+	await ctx.runMutation("markPaid", { orderId: event.payload.order.entity.id });
+	return new Response("ok");
+});
+
+// worker.ts
+const http = httpRouter();
+http.route({ path: "/razorpay/webhook", method: "POST", handler: functions.razorpayWebhook });
+const { Project, worker } = createProject({ schema, functions, http });
+```
+
+`/api/` and `/admin` are the project's own. `ctx.auth` works with an `Authorization: Bearer` sign-in token.
+
+## Scheduled functions and crons
+
+```ts
+await ctx.scheduler.runAfter(5 * 60_000, "sendReminder", { userId });     // in a mutation or action
+await ctx.scheduler.runAt(new Date("2027-01-01T00:00:00Z"), "happyNewYear");
+await ctx.scheduler.cancel(jobId);
+
+// crons.ts
+const crons = cronJobs();
+crons.interval("clear old sessions", { hours: 1 }, "clearSessions");
+crons.daily("daily report", { hourUTC: 3, minuteUTC: 30 }, "sendReport");
+crons.cron("weekday mornings", "0 9 * * 1-5", "remind");
+export default crons;                       // createProject({ ..., crons })
+```
+
+Jobs are stored in the project's SQLite and woken by a Durable Object alarm. Scheduling from a mutation happens only if the mutation commits. A scheduled mutation runs **exactly once** (it is marked done in the same transaction as its writes); a scheduled action runs at most once. Every run, with its result or error, shows on the dashboard's Scheduled jobs page for 7 days.
+
+## Files
+
+Bind an R2 bucket as `FILES` (hosted projects have one). Then:
+
+```ts
+// a mutation returns an upload address (good for an hour); the browser POSTs the file to it
+export const uploadUrl = mutation({ handler: (ctx) => ctx.storage.generateUploadUrl() });
+const storageId = await db.upload(await db.mutation("uploadUrl"), file);   // save storageId in a document: v.id("_storage")
+
+await ctx.storage.getUrl(storageId);        // the file's address, or null
+await ctx.storage.getMetadata(storageId);   // { size, contentType, _creationTime }
+await ctx.storage.delete(storageId);        // in a mutation: after it commits
+await ctx.storage.store(blob);              // actions: store bytes you fetched or made
+await ctx.storage.get(storageId);           // actions: read them back as a Blob
+```
+
+Files are served straight from R2. Their addresses are long and random, so anyone with the address can download the file.
+
+## Environment variables
+
+Functions read `ctx.env`: the worker's vars and secrets, plus values set on the dashboard's Environment variables page (those win). `ADMIN_KEY` is never passed to functions.
+
+## Dashboard
+
+Data (with editing), Run a function, Scheduled jobs (with cancel), Logs (every mutation, action, HTTP call and error is kept; successful queries since the project last started), Files, Environment variables, and Sign-in and access. WebSockets hibernate: an idle project with open connections stops costing compute, and live queries come back when it wakes.
+
 ## What it guarantees
 
 - A mutation is all or nothing, and mutations run one at a time.
@@ -98,6 +202,8 @@ export const top = query({
 - Live queries update when a table they read changes, and only then.
 - Types flow from your functions file to the client: a wrong name or field fails to compile.
 - Changing a table's fields is refused if documents already in it would no longer fit.
+- Search and vector indexes are written in the same transaction as the documents: never behind.
+- A scheduled mutation runs exactly once; a scheduled action at most once.
 
 ## Layout
 
@@ -105,9 +211,12 @@ export const top = query({
 - `runtime/` the stock runtime every new project starts on (`npm run build:runtime` → `dist/project-runtime.js`,
   copied into the app as `workers/lib/project-runtime.txt`)
 - `bin/enterprised.ts` the CLI
-- `test/` engine, tables and type checks (`npm test`, `npm run typecheck`)
+- `test/` engine, tables, indexes, platform (actions, jobs, crons, search, vectors, files, env, logs, routes) and type checks
+  (`npm test`, `npm run typecheck`); `example/` uses every feature (`npm run dev`)
 
 ## Not yet
 
-Enterprised's own sign-in for your app's users (today you bring a provider), actions and scheduled jobs, file storage, WebSocket
-hibernation, logs and usage in the dashboard. The public API has no rate limit of its own yet.
+Enterprised's own sign-in for your app's users (today you bring a provider); vector search through Cloudflare Vectorize for
+tables past tens of thousands of vectors; optimistic updates in the client; dev, preview and production deployments of one
+project; data import and export; components (installable modules such as commerce). The public API has no rate limit of its
+own yet. Each project lives in one Durable Object, so it holds at most 10 GB.
