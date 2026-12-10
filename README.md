@@ -70,6 +70,27 @@ createProject({ schema, functions, auth: { providers: [{ issuer: "https://your-a
 Tokens are checked against the provider's published keys (RS256 or ES256), and must have the right issuer, audience
 and expiry. A request with a bad token is refused (401); one with no token runs as a signed-out caller.
 
+## Indexes and pagination
+
+Without an index a query reads its whole table. Declare an index and read through it to read only what matches, already sorted:
+
+```ts
+// schema.ts
+posts: defineTable({ author: v.string(), score: v.number() }).index("by_author_score", ["author", "score"]),
+
+// functions.ts
+export const top = query({
+	args: { author: v.string(), cursor: v.optional(v.union(v.string(), v.null())) },
+	handler: (ctx, { author, cursor }) =>
+		ctx.db.query("posts")
+			.withIndex("by_author_score", (q) => q.eq("author", author).gte("score", 10))
+			.order("desc")
+			.paginate({ numItems: 20, cursor }),
+});
+```
+
+`withIndex` takes `eq` on the index's fields in order, then at most one lower bound (`gt`, `gte`) and one upper bound (`lt`, `lte`) on the next field. `paginate` returns `{ page, isDone, continueCursor }`; pass `continueCursor` back to get the next page. Documents with a missing field sort first. Changing an index's fields rebuilds it; removing it drops it.
+
 ## What it guarantees
 
 - A mutation is all or nothing, and mutations run one at a time.
@@ -88,5 +109,5 @@ and expiry. A request with a bad token is refused (401); one with no token runs 
 
 ## Not yet
 
-Enterprised's own sign-in for your app's users (today you bring a provider), indexes and pagination, actions and scheduled jobs, file storage, WebSocket
+Enterprised's own sign-in for your app's users (today you bring a provider), actions and scheduled jobs, file storage, WebSocket
 hibernation, logs and usage in the dashboard. The public API has no rate limit of its own yet.

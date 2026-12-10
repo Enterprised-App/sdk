@@ -21,3 +21,19 @@ export async function checks() {
 	await db.mutation("toggleTask", { id: "lists:1" });
 	db.subscribe("openTasks", {}, (open) => open.map((t) => t.done satisfies boolean));
 }
+
+// Indexes: names and fields are checked against the schema.
+import { defineFunctions, defineSchema, defineTable, v } from "../src/index.ts";
+const ixSchema = defineSchema({ posts: defineTable({ author: v.string(), score: v.number() }).index("by_author", ["author"]) });
+const { query } = defineFunctions(ixSchema);
+export const indexChecks = query({ handler: async (ctx) => {
+	const page = await ctx.db.query("posts").withIndex("by_author", (q) => q.eq("author", "ann")).paginate({ numItems: 10 });
+	page.page[0].score satisfies number;
+	page.continueCursor satisfies string | null;
+	// @ts-expect-error no such index
+	ctx.db.query("posts").withIndex("by_nope");
+	// @ts-expect-error wrong value type for the field
+	ctx.db.query("posts").withIndex("by_author", (q) => q.eq("author", 1));
+	// @ts-expect-error an index must list fields of its table
+	defineTable({ a: v.string() }).index("x", ["b"]);
+} });
