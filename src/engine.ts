@@ -645,6 +645,11 @@ export class Engine {
 	// shortcut: a query that reads the clock (Date.now) is cached like any other; Convex freezes time in queries for this.
 	private cache = new Map<string, { tables: Set<string>; json: string }>();
 	private generation = 0;
+	/**
+	 * The last commit's sequence number. It only grows, also across restarts (it follows the clock), so a client can say
+	 * "after commit N" and a relay can tell whether it has caught up.
+	 */
+	seq = 0;
 	private clearCache() { this.cache.clear(); this.generation++; }
 	private invalidate(tables: Set<string>) {
 		this.generation++;
@@ -984,7 +989,10 @@ export class Engine {
 	private write<T>(body: () => Promise<{ value: T; tables: Set<string>; after?: (() => Promise<void>)[] }>): Promise<T> {
 		const next = this.lock.then(async () => {
 			const { value, tables, after } = await body();
-			if (tables.size) this.invalidate(tables);
+			if (tables.size) {
+				this.seq = Math.max(this.seq + 1, this.now());
+				this.invalidate(tables);
+			}
 			this.wake();
 			await this.refresh(tables);
 			if (tables.size) this.opts.onChange?.([...tables]);
