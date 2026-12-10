@@ -81,7 +81,7 @@ const parse = (text) => { try { return [JSON.parse(text || "{}"), null]; } catch
 
 function login(message) {
 	const input = $("input", { type: "password", placeholder: "Admin key", autocomplete: "current-password" });
-	const form = $("form", { class: "panel login", on: { submit: (e) => { e.preventDefault(); key = input.value.trim(); sessionStorage.setItem("enterprised-admin-key", key); route(); } } },
+	const form = $("form", { class: "panel login", on: { submit: (e) => { e.preventDefault(); key = input.value.trim(); sessionStorage.setItem("enterprised-admin-key", key); authLive(); route(); } } },
 		$("h1", { text: "Admin" }), $("p", { class: "sub", text: "Enter the ADMIN_KEY you set for this project." }), input,
 		message ? $("p", { class: "err", text: message }) : null,
 		$("div", { class: "row" }, $("button", { class: "primary", type: "submit", text: "Open" })));
@@ -340,8 +340,26 @@ async function envPage(main) {
 		list, $("div", { class: "row" }, $("button", { text: "+ Add variable", on: { click: () => { rows.push({ name: "", value: "" }); draw(); } } }), $("button", { class: "primary", text: "Save", on: { click: save } })), error, saved);
 }
 
+// Live: the project says when a commit changes data; the data, jobs, logs and files pages reload, unless you're typing
+// or have a dialog open (then they reload when you leave the field).
+let sock, liveTimer;
+const authLive = () => { if (key && sock && sock.readyState === 1) sock.send(JSON.stringify({ type: "auth", key })); };
+function live() {
+	sock = new WebSocket(location.origin.replace(/^http/, "ws") + BASE + "live");
+	sock.onopen = authLive;
+	sock.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "changed") { clearTimeout(liveTimer); liveTimer = setTimeout(refresh, 250); } };
+	sock.onclose = () => setTimeout(live, 3000);
+}
+function refresh() {
+	const page = location.hash.slice(1) || "/data/";
+	if (!["/data/", "/jobs", "/logs", "/files"].some((p) => page.startsWith(p))) return;
+	const el = document.activeElement;
+	if ((el && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) || document.querySelector("dialog[open]")) { addEventListener("focusout", () => setTimeout(refresh, 0), { once: true }); return; }
+	route();
+}
 addEventListener("hashchange", route);
 route();
+live();
 </script>
 </body>
 </html>`;
