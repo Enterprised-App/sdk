@@ -13,7 +13,9 @@ Connect your agent to Enterprised's MCP server (token at https://app.enterprised
 
 The agent uses `create_project`, `define_table` and `add_document`. Open the dashboard from
 https://app.enterprised.app/projects to see and edit the data, or add tables from the dashboard's **New table** page.
-Apps read the data at `https://app.enterprised.app/p/<project>/api/query` with the built-in `_list` and `_get` queries.
+Tables are private to you until you say otherwise: tick a table under **Sign-in and access** in the dashboard (or ask
+your agent) and apps can read it at `https://app.enterprised.app/p/<project>/api/query` with the built-in `_list` and
+`_get` queries.
 
 ## 2. You (or your agent) write code
 
@@ -40,6 +42,34 @@ const tasks = useQuery(db, "listTasks", {});   // live: re-renders when tasks ch
 await db.mutation("addTask", { text: "Ship it" });
 ```
 
+## Signed-in users
+
+Your app signs people in with any OpenID Connect provider (Clerk, Auth0, Google, Firebase, Supabase...) and hands
+the client a way to get the user's ID token. Functions then know who is calling:
+
+```ts
+// in your app
+db.setAuth(() => clerk.session?.getToken({ template: "enterprised" }));
+
+// enterprised/functions.ts
+export const myNotes = query({
+	handler: async (ctx) => {
+		const me = await ctx.auth.getUserIdentity();   // null when signed out
+		if (!me) throw new FunctionError("Sign in first");
+		return (await ctx.db.query("notes").collect()).filter((n) => n.owner === me.tokenIdentifier);
+	},
+});
+```
+
+Tell the project which providers to trust, in code or in the dashboard's **Sign-in and access** page:
+
+```ts
+createProject({ schema, functions, auth: { providers: [{ issuer: "https://your-app.clerk.accounts.dev", audience: "enterprised" }] } });
+```
+
+Tokens are checked against the provider's published keys (RS256 or ES256), and must have the right issuer, audience
+and expiry. A request with a bad token is refused (401); one with no token runs as a signed-out caller.
+
 ## What it guarantees
 
 - A mutation is all or nothing, and mutations run one at a time.
@@ -58,5 +88,5 @@ await db.mutation("addTask", { text: "Ship it" });
 
 ## Not yet
 
-Auth for your app's users (`ctx.auth`), indexes and pagination, actions and scheduled jobs, file storage, WebSocket
+Enterprised's own sign-in for your app's users (today you bring a provider), indexes and pagination, actions and scheduled jobs, file storage, WebSocket
 hibernation, logs and usage in the dashboard. The public API has no rate limit of its own yet.

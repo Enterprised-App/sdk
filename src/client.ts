@@ -5,6 +5,7 @@
 //   const db = new EnterprisedClient<typeof api>("https://my-project.example.workers.dev");
 //   await db.mutation("addTask", { text: "Ship it" });
 //   const stop = db.subscribe("listTasks", {}, (tasks) => render(tasks));
+//   db.setAuth(() => clerk.session?.getToken({ template: "enterprised" }));   // signed-in users: ctx.auth in functions
 import type { FunctionDef } from "./engine.ts";
 
 type Names<F, K extends string> = { [N in keyof F & string]: F[N] extends FunctionDef<infer Kind, any, any> ? (Kind extends K ? N : never) : never }[keyof F & string];
@@ -24,6 +25,8 @@ export class EnterprisedClient<F> {
 	private seq = 0;
 	private retry = 0;
 	private closed = false;
+	private getToken?: () => Promise<string | null | undefined> | string | null | undefined;
+	private refreshTimer?: ReturnType<typeof setTimeout>;
 
 	private url: string;
 
@@ -31,8 +34,32 @@ export class EnterprisedClient<F> {
 		this.url = url.replace(/\/$/, "");
 	}
 
+	/**
+	 * Signs the client in: `getToken` returns the user's ID token from your sign-in provider (or null when signed out).
+	 * It is called for each request and again before the token expires. Pass null to sign out.
+	 */
+	setAuth(getToken: (() => Promise<string | null | undefined> | string | null | undefined) | null) {
+		this.getToken = getToken ?? undefined;
+		if (this.ws?.readyState === WebSocket.OPEN) void this.sendAuth(this.ws);
+	}
+
+	private async token() {
+		try { return (await this.getToken?.()) || null; } catch { return null; }
+	}
+
+	/** Sends the current token over the live connection, and plans the next send a minute before it expires. */
+	private async sendAuth(ws: WebSocket) {
+		clearTimeout(this.refreshTimer);
+		const token = await this.token();
+		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "auth", token }));
+		const exp = token ? Number(JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).exp) : NaN;
+		if (Number.isFinite(exp)) this.refreshTimer = setTimeout(() => this.ws === ws && void this.sendAuth(ws), Math.max(5_000, exp * 1000 - Date.now() - 60_000));
+	}
+
 	private async call(path: "query" | "mutation", name: string, args: unknown) {
-		const res = await fetch(`${this.url}/api/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, args: args ?? {} }) });
+		const token = await this.token();
+		const headers: Record<string, string> = { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+		const res = await fetch(`${this.url}/api/${path}`, { method: "POST", headers, body: JSON.stringify({ name, args: args ?? {} }) });
 		const body = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { value?: unknown; error?: string };
 		if (!res.ok || body.error) throw new Error(body.error ?? `The server answered ${res.status}`);
 		return body.value;
@@ -62,6 +89,7 @@ export class EnterprisedClient<F> {
 	/** Closes the live connection. */
 	close() {
 		this.closed = true;
+		clearTimeout(this.refreshTimer);
 		this.ws?.close();
 		for (const w of this.waiting.values()) w.reject(new Error("The client was closed"));
 		this.waiting.clear();
@@ -77,12 +105,15 @@ export class EnterprisedClient<F> {
 		if (this.ws && this.ws.readyState <= WebSocket.OPEN) return this.ws;
 		const ws = new WebSocket(`${this.url.replace(/^http/, "ws")}/api/ws`);
 		this.ws = ws;
-		ws.addEventListener("open", () => {
+		ws.addEventListener("open", async () => {
 			this.retry = 0;
+			if (this.getToken) await this.sendAuth(ws); // before the subscriptions, so they run as the user
+			if (ws.readyState !== WebSocket.OPEN) return;
 			for (const [id, l] of this.live) ws.send(JSON.stringify({ type: "subscribe", id, name: l.name, args: l.args }));
 		});
 		ws.addEventListener("message", (event) => {
 			const m = JSON.parse(String(event.data)) as { type: string; id: string; value?: unknown; error?: string };
+			if (m.type === "auth" && (m as { ok?: boolean }).ok === false) for (const x of this.live.values()) x.onError?.(new Error(m.error ?? "Sign-in was refused"));
 			const l = this.live.get(m.id);
 			if (m.type === "result" && l) {
 				if (m.error !== undefined) l.onError?.(new Error(m.error));

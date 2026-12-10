@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { Engine, type Sql } from "../src/engine.ts";
+import { Engine, FunctionError, type Sql } from "../src/engine.ts";
 import * as functions from "../example/functions.ts";
 import schema from "../example/schema.ts";
 
@@ -89,4 +89,35 @@ test("queries cannot write", async () => {
 	const sneaky = { kind: "query", handler: (ctx: any) => ctx.db.insert("lists", { name: "x" }) };
 	const e = new Engine(engine().sql, schema, { sneaky });
 	await assert.rejects(e.query("sneaky"), /cannot change data/);
+});
+
+test("functions see who is calling, and live queries are kept apart per user", async () => {
+	const { defineFunctions, defineSchema, defineTable } = await import("../src/engine.ts");
+	const { v } = await import("../src/values.ts");
+	const s2 = defineSchema({ notes: defineTable({ owner: v.string(), text: v.string() }) });
+	const { query, mutation } = defineFunctions(s2);
+	const fns = {
+		myNotes: query({ handler: async (ctx) => {
+			const me = await ctx.auth.getUserIdentity();
+			if (!me) throw new FunctionError("Sign in first");
+			return (await ctx.db.query("notes").collect()).filter((n) => n.owner === me.tokenIdentifier).map((n) => n.text);
+		} }),
+		addNote: mutation({ args: { text: v.string() }, handler: async (ctx, { text }) => {
+			const me = await ctx.auth.getUserIdentity();
+			if (!me) throw new FunctionError("Sign in first");
+			return ctx.db.insert("notes", { owner: me.tokenIdentifier, text });
+		} }),
+	};
+	const e = new Engine(engine().sql, s2, fns);
+	const asha = { identity: { subject: "a", issuer: "https://i", tokenIdentifier: "https://i|a" } };
+	const ravi = { identity: { subject: "r", issuer: "https://i", tokenIdentifier: "https://i|r" } };
+	await assert.rejects(e.mutation("addNote", { text: "x" }), /Sign in first/);
+	const seenA: unknown[] = [], seenR: unknown[] = [];
+	e.subscribe("myNotes", {}, (r) => seenA.push(r), asha);
+	e.subscribe("myNotes", {}, (r) => seenR.push(r), ravi);
+	await new Promise((r) => setTimeout(r, 0));
+	await e.mutation("addNote", { text: "Asha's note" }, asha);
+	assert.deepEqual(seenA.at(-1), { value: ["Asha's note"] });
+	assert.deepEqual(seenR.at(-1), { value: [] });
+	assert.deepEqual(await e.query("myNotes", {}, ravi), []);
 });
