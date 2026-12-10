@@ -8,9 +8,11 @@
 //   db.setAuth(() => clerk.session?.getToken({ template: "enterprised" }));   // signed-in users: ctx.auth in functions
 import type { FunctionDef } from "./engine.ts";
 
-type Names<F, K extends string> = { [N in keyof F & string]: F[N] extends FunctionDef<infer Kind, any, any> ? (Kind extends K ? N : never) : never }[keyof F & string];
+// Internal functions are left out: the server refuses them from outside.
+type Names<F, K extends string> = { [N in keyof F & string]: F[N] extends FunctionDef<infer Kind, any, any> ? (Kind extends K ? (F[N] extends { internal: true } ? never : N) : never) : never }[keyof F & string];
 export type QueryNames<F> = Names<F, "query">;
 export type MutationNames<F> = Names<F, "mutation">;
+export type ActionNames<F> = Names<F, "action">;
 export type ArgsOf<F, N extends keyof F> = F[N] extends { _args?: infer A } ? A : never;
 export type ReturnOf<F, N extends keyof F> = F[N] extends { _returns?: infer R } ? R : never;
 /** No argument needed when the function takes none. */
@@ -56,7 +58,7 @@ export class EnterprisedClient<F> {
 		if (Number.isFinite(exp)) this.refreshTimer = setTimeout(() => this.ws === ws && void this.sendAuth(ws), Math.max(5_000, exp * 1000 - Date.now() - 60_000));
 	}
 
-	private async call(path: "query" | "mutation", name: string, args: unknown) {
+	private async call(path: "query" | "mutation" | "action", name: string, args: unknown) {
 		const token = await this.token();
 		const headers: Record<string, string> = { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) };
 		const res = await fetch(`${this.url}/api/${path}`, { method: "POST", headers, body: JSON.stringify({ name, args: args ?? {} }) });
@@ -73,6 +75,19 @@ export class EnterprisedClient<F> {
 	/** Runs a mutation. It is all or nothing: if it fails, nothing was written. */
 	mutation<N extends MutationNames<F>>(name: N, ...[args]: ArgsParam<F, N>): Promise<ReturnOf<F, N>> {
 		return this.call("mutation", name, args) as Promise<ReturnOf<F, N>>;
+	}
+
+	/** Runs an action (it can call outside services, so it isn't a transaction). */
+	action<N extends ActionNames<F>>(name: N, ...[args]: ArgsParam<F, N>): Promise<ReturnOf<F, N>> {
+		return this.call("action", name, args) as Promise<ReturnOf<F, N>>;
+	}
+
+	/** Uploads a file: `uploadUrl` comes from a mutation that returns ctx.storage.generateUploadUrl(). Returns the storage id. */
+	async upload(uploadUrl: string, file: Blob): Promise<string> {
+		const res = await fetch(uploadUrl, { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file });
+		const body = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { storageId?: string; error?: string };
+		if (!res.ok || !body.storageId) throw new Error(body.error ?? `The server answered ${res.status}`);
+		return body.storageId;
 	}
 
 	/** Calls `onUpdate` with the query's result now and every time the data behind it changes. Returns a stop function. */
