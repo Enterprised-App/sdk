@@ -8,6 +8,6 @@ crons.interval("tick", { minutes: 1 }, "tick");
 const http = httpRouter();
 http.route({ path: "/hooks/task", method: "POST", handler: functions.webhook });
 
-const { Project, worker } = createProject({ schema, functions, crons, http });
-export { Project };
+const { Project, Relay, worker } = createProject({ schema, functions, crons, http });
+export { Project, Relay };
 export default worker;

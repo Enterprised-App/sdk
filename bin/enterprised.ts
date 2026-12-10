@@ -57,8 +57,8 @@ export const addTask = mutation({
 import * as functions from "./functions";
 import schema from "./schema";
 
-const { Project, worker } = createProject({ schema, functions });
-export { Project };
+const { Project, Relay, worker } = createProject({ schema, functions });
+export { Project, Relay };
 export default worker;
 `,
 	"wrangler.jsonc": `// For \`enterprised dev\` and bundling. On Enterprised the same bindings are set for you.
@@ -66,8 +66,9 @@ export default worker;
 	"name": "my-enterprised-project",
 	"main": "worker.ts",
 	"compatibility_date": "2026-12-01",
-	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }] },
-	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }]
+	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }, { "name": "RELAY", "class_name": "Relay" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }, { "tag": "v2", "new_sqlite_classes": ["Relay"] }]
+	// Relays (a read tier in each Cloudflare location, for many viewers): createProject({ ..., relays: true }) or "vars": { "RELAYS": "on" }
 	// File storage (ctx.storage): add an R2 bucket bound as FILES, e.g.
 	// "r2_buckets": [{ "binding": "FILES", "bucket_name": "my-project-files" }]
 	// Your frontend on the same host (deploy it with --site): after your build, serve its folder here, e.g.

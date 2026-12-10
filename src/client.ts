@@ -25,6 +25,8 @@ export class EnterprisedClient<F> {
 	private live = new Map<string, Live>();
 	private waiting = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 	private seq = 0;
+	/** The newest commit this client has seen (from its own writes), sent with queries so a relay never answers from before it. */
+	private after = 0;
 	private retry = 0;
 	private closed = false;
 	private getToken?: () => Promise<string | null | undefined> | string | null | undefined;
@@ -61,8 +63,9 @@ export class EnterprisedClient<F> {
 	private async call(path: "query" | "mutation" | "action", name: string, args: unknown) {
 		const token = await this.token();
 		const headers: Record<string, string> = { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) };
-		const res = await fetch(`${this.url}/api/${path}`, { method: "POST", headers, body: JSON.stringify({ name, args: args ?? {} }) });
-		const body = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { value?: unknown; error?: string };
+		const res = await fetch(`${this.url}/api/${path}`, { method: "POST", headers, body: JSON.stringify({ name, args: args ?? {}, ...(path === "query" && this.after ? { after: this.after } : {}) }) });
+		const body = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { value?: unknown; error?: string; seq?: number };
+		if (typeof body.seq === "number" && body.seq > this.after) this.after = body.seq;
 		if (!res.ok || body.error) throw new Error(body.error ?? `The server answered ${res.status}`);
 		return body.value;
 	}

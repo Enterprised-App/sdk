@@ -195,6 +195,23 @@ Functions read `ctx.env`: the worker's vars and secrets, plus values set on the 
 
 Data (with editing), Run a function, Scheduled jobs (with cancel), Logs (every mutation, action, HTTP call and error is kept; successful queries since the project last started), Files, Environment variables, and Sign-in and access. WebSockets hibernate: an idle project with open connections stops costing compute, and live queries come back when it wakes.
 
+## Many viewers: relays
+
+A project is one Durable Object, so every write is in order. Reads can spread out: turn on relays and each Cloudflare
+location gets a Relay that holds its visitors' live connections and answers their one-off queries.
+
+```ts
+const { Project, Relay, worker } = createProject({ schema, functions, relays: true }); // or the RELAYS=on var
+export { Project, Relay };
+```
+
+(`wrangler.jsonc` binds `Relay` as `RELAY`; `enterprised init` writes it for you.) Viewers of the same query as the same
+user share one subscription per location, so a thousand people on one page cost the project one subscription per
+location instead of a thousand. Mutations still run on the project. A client that just wrote never reads from before its
+write: each write returns its commit number, the client sends it with its next query, and the relay waits until it has
+caught up or hands the query to the project. Relays cost compute while someone is connected through them, so they're off
+by default.
+
 ## What it guarantees
 
 - A mutation is all or nothing, and mutations run one at a time.
@@ -219,4 +236,5 @@ Data (with editing), Run a function, Scheduled jobs (with cancel), Logs (every m
 Enterprised's own sign-in for your app's users (today you bring a provider); vector search through Cloudflare Vectorize for
 tables past tens of thousands of vectors; optimistic updates in the client; dev, preview and production deployments of one
 project; data import and export; components (installable modules such as commerce). The public API has no rate limit of its
-own yet. Each project lives in one Durable Object, so it holds at most 10 GB.
+own yet. Each project lives in one Durable Object, so it holds at most 10 GB and its writes go through one place (relays
+spread the reads, not the writes).

@@ -3,6 +3,6 @@
 // replaces it with the developer's own build of the same runtime plus their functions.
 import { createProject } from "../src/server.ts";
 
-const { Project, worker } = createProject({ schema: {}, functions: {} });
-export { Project };
+const { Project, Relay, worker } = createProject({ schema: {}, functions: {} });
+export { Project, Relay };
 export default worker;
