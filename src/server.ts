@@ -34,7 +34,7 @@ export { cronJobs } from "./cron.ts";
 export { httpRouter } from "./http.ts";
 export { v, type Id, type Infer } from "./values.ts";
 
-export type ProjectEnv = { PROJECT: DurableObjectNamespace; RELAY?: DurableObjectNamespace; RELAYS?: string; ADMIN_KEY?: string; ASSETS?: Fetcher; FILES?: R2Bucket; FILES_PREFIX?: string; PUBLIC_URL?: string; AUTH?: SessionAuth };
+export type ProjectEnv = { PROJECT: DurableObjectNamespace; RELAY?: DurableObjectNamespace; RELAYS?: string; ADMIN_KEY?: string; ASSETS?: Fetcher; FILES?: R2Bucket; FILES_PREFIX?: string; INTEGRATIONS?: { call(provider: string, path: string, init: object): Promise<Response> }; PUBLIC_URL?: string; AUTH?: SessionAuth };
 
 const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type, authorization" };
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -179,6 +179,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 			const blob = (b: unknown) => (b instanceof Uint8Array ? b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) : b);
 			this.engine = new Engine({ exec: (q, ...b) => sql.exec(q, ...b.map(blob)).toArray() as Record<string, unknown>[], transaction: (fn) => ctx.storage.transactionSync(fn) }, schema, functions, {
 				files: env.FILES ? r2Files(env.FILES, env.FILES_PREFIX) : undefined,
+				integrations: env.INTEGRATIONS ? (provider, path, init) => env.INTEGRATIONS!.call(provider, path, init) : undefined,
 				env: textEnv(env),
 				crons: crons?.jobs,
 				onSchedule: (at) => void (at === null ? ctx.storage.deleteAlarm() : ctx.storage.setAlarm(at)),

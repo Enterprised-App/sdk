@@ -208,6 +208,8 @@ Files are served straight from R2. Their addresses are long and random, so anyon
 
 Functions read `ctx.env`: the worker's vars and secrets, plus values set on the dashboard's Environment variables page (those win). `ADMIN_KEY` is never passed to functions.
 
+Connected services: in an action, `ctx.integrations.fetch("stripe", "/v1/customers", { method: "POST", body })` calls the service with the key you connected on the project's dashboard (Integrations) or through your agent. The key is added on Enterprised's side and the call can only reach that service's own API host, so your code never holds the key. Supported today: claude, codex, gemini, sarvam and stripe. Only on a deployed project; locally it throws.
+
 ## Dashboard
 
 Data (with editing), Run a function, Scheduled jobs (with cancel), Logs (every mutation, action, HTTP call and error is kept; successful queries since the project last started), Files, Environment variables, and Sign-in and access. WebSockets hibernate: an idle project with open connections stops costing compute, and live queries come back when it wakes.

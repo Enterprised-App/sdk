@@ -185,6 +185,8 @@ export type ActionCtx<S extends Schema> = {
 	scheduler: Scheduler;
 	storage: StorageActionWriter;
 	env: Env;
+	/** Services connected to this project (dashboard → Integrations): the platform adds the key and only reaches the service's own API host, so the code never holds the key. */
+	integrations: { fetch(provider: string, path: string, init?: { method?: string; headers?: HeadersInit; body?: string | null }): Promise<Response> };
 	/** The documents most similar to `vector`, best first, with a cosine `_score` from -1 to 1. */
 	vectorSearch<T extends TableName<S>, N extends keyof VectorsOf<S, T> & string>(table: T, index: N, query: {
 		vector: number[]; limit?: number; filter?: (q: VectorFilter<Doc<S, T>>) => VectorFilterExpr;
@@ -615,6 +617,8 @@ export interface FileStore {
 }
 export type EngineOptions = {
 	files?: FileStore;
+	/** Calls a connected service for ctx.integrations.fetch. Absent (local runs, tests): it throws a clear error. */
+	integrations?: (provider: string, path: string, init: { method?: string; headers?: [string, string][]; body?: string | null }) => Promise<Response>;
 	/** Values from the worker's environment (vars and secrets) that functions see in ctx.env. */
 	env?: Record<string, string>;
 	crons?: CronSpec[];
@@ -967,6 +971,16 @@ export class Engine {
 				get: (id) => this.getFile(id),
 			},
 			env: this.envVars(),
+			integrations: {
+				fetch: async (provider, path, init) => {
+					const call = this.opts.integrations;
+					if (!call) throw new FunctionError("ctx.integrations.fetch only works on a deployed Enterprised project. Connect the service in the dashboard, then deploy.");
+					const { headers, body, method } = init ?? {};
+					const pairs: [string, string][] = [];
+					new Headers(headers).forEach((v, k) => pairs.push([k, v]));
+					return call(provider, path, { method, headers: pairs, body: body ?? null });
+				},
+			},
 			vectorSearch: async (table, index, q) => this.vectorSearch(table, index, q as never) as never,
 		};
 	}

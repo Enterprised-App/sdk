@@ -51,6 +51,7 @@ const fns = {
 	} }),
 	cancel: mutation({ args: { id: v.string() }, handler: (ctx, a) => ctx.scheduler.cancel(a.id as never) }),
 	viaAction: action({ args: { text: v.string() }, handler: async (ctx, a) => { await ctx.runMutation("write", { text: a.text }); return ctx.runQuery("logs"); } }),
+	useIntegration: action({ handler: async (ctx) => (await ctx.integrations.fetch("stripe", "/v1/charges", { method: "POST", headers: { "content-type": "text/plain" }, body: "x" })).text() }),
 	boom: action({ handler: async () => { throw new FunctionError("boom"); } }),
 	failing: internalMutation({ handler: async () => { throw new FunctionError("nope"); } }),
 	envKey: query({ handler: (ctx) => ({ secret: ctx.env.API_KEY ?? null, admin: ctx.env.ADMIN_KEY ?? null }) }),
@@ -362,4 +363,12 @@ test("query cache: reused until a commit touches a table it read; per caller; in
 	assert.equal(await e.query("secretCount", {}, ANONYMOUS_ACTION, true), 1);
 	await assert.rejects(e.query("secretCount"), /no function|internal/i, "cached internal result is not served outside");
 	assert.equal(calls.secret, 1);
+});
+
+test("ctx.integrations.fetch hands the call to the platform, and says so when there is none", async () => {
+	const seen: unknown[][] = [];
+	const { e } = make({ integrations: async (...a) => { seen.push(a); return new Response("ok"); } });
+	assert.equal(await e.action("useIntegration", {}, { identity: null, admin: true }), "ok");
+	assert.deepEqual(seen, [["stripe", "/v1/charges", { method: "POST", headers: [["content-type", "text/plain"]], body: "x" }]]);
+	await assert.rejects(make().e.action("useIntegration", {}, { identity: null, admin: true }), /only works on a deployed/);
 });
