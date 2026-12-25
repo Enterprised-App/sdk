@@ -6,11 +6,13 @@
 //   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
 //     --site <folder>                 also publish a built frontend (dist, build…) at the project's site address
 //     --spa                           a single-page app: unknown paths get index.html
-// Needs ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent) for create and deploy.
+//   enterprised login | whoami | logout   sign in in the browser (--no-browser, --read, --json), see who you are, sign out
+// create and deploy use the token from `login`, or ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { NOT_SIGNED_IN, accountToken, fail, runAuth } from "./login.ts";
 
 const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app").replace(/\/$/, "");
 const DIR = "enterprised";
@@ -26,8 +28,7 @@ function die(message: string): never {
 }
 
 async function call(path: string, body: unknown) {
-	const token = process.env.ENTERPRISED_TOKEN;
-	if (!token) die("set ENTERPRISED_TOKEN first. Create one at https://app.enterprised.app/agent");
+	const token = accountToken(APP) ?? fail(NOT_SIGNED_IN, 4);
 	const res = await fetch(`${APP}/api/projects${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
 	const out = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as Record<string, unknown>;
 	if (!res.ok) die(String(out.error ?? res.status));
@@ -77,7 +78,9 @@ export default worker;
 `,
 };
 
-if (cmd === "init") {
+if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
+	process.exit(await runAuth(cmd, process.argv.slice(3)));
+} else if (cmd === "init") {
 	if (existsSync(DIR)) die(`${DIR}/ already exists`);
 	mkdirSync(DIR);
 	for (const [name, content] of Object.entries(files)) writeFileSync(join(DIR, name), content);
