@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // enterprised: the developer CLI.
 //   enterprised init                 add an enterprised/ folder (schema, functions, worker) to this app
+//     --template social              a working social app instead: profiles, posts, follows, likes, comments, notifications, photos, and a web app
 //   enterprised dev                  run it locally (wrangler dev), admin panel at http://localhost:8787/admin
 //   enterprised create <name>        create a project on Enterprised and print its URLs
 //   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
@@ -20,6 +21,7 @@ import { AGENT_DOC, APP, EXIT, FORCE, NOT_LOGGED_IN, argv, fail, getToken, out }
 import { DIR, runDoctor, typecheck } from "./doctor.ts";
 import { dev, testCall } from "./dev.ts";
 import { runAuth } from "./login.ts";
+import { initTemplate } from "./templates.ts";
 
 const [, , cmd, arg, ...rest] = argv;
 const flag = (name: string) => rest.indexOf(name) >= 0 ? rest[rest.indexOf(name) + 1] ?? "" : undefined;
@@ -81,8 +83,13 @@ export default worker;
 `,
 };
 
+const tpl = process.argv.indexOf("--template");
+const template = tpl > 0 ? process.argv[tpl + 1] ?? "" : "basic";
 if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
 	process.exit(await runAuth(cmd, process.argv.slice(3)));
+} else if (cmd === "init" && template !== "basic") {
+	if (existsSync(DIR)) die(`${DIR}/ already exists`);
+	try { console.log(initTemplate(template).join("\n")); } catch (e) { die((e as Error).message); }
 } else if (cmd === "init") {
 	// Never overwrite: existing files are skipped unless --force.
 	const written: string[] = [], skipped: string[] = [];
