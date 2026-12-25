@@ -228,7 +228,7 @@ async function settingsPage(main, tables) {
 	main.append($("h1", { text: "Sign-in and access" }),
 		$("p", { class: "sub", text: "Who your app's users are, and what anyone can read without a function." }),
 		$("div", { class: "panel" }, $("strong", { text: "Sign-in providers" }),
-			$("p", { class: "sub", style: "margin:4px 0 12px", text: "Your app signs people in with a provider such as Clerk, Auth0, Google or Firebase and sends their ID token. Functions read the user with ctx.auth.getUserIdentity()." }),
+			$("p", { class: "sub", style: "margin:4px 0 12px", text: "Hosted on Enterprised, db.auth gives your app built-in sign-in by emailed code, with no provider. To use your own instead, add a provider such as Clerk, Auth0, Google or Firebase: your app sends their ID token. Either way, functions read the user with ctx.auth.getUserIdentity()." }),
 			s.providersFromCode.length ? $("p", { class: "sub", text: "Also set in code: " + s.providersFromCode.map((p) => p.issuer).join(", ") }) : null,
 			list, $("button", { text: "+ Add provider", on: { click: () => { providers.push({ issuer: "", audience: "" }); draw(); } } })),
 		$("div", { class: "panel" }, $("strong", { text: "Public tables" }),

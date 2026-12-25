@@ -1,7 +1,7 @@
 // Sign-in for a project's users: the app signs people in with any OpenID Connect provider (Clerk, Auth0, Google,
 // Firebase, Supabase, Better Auth's JWT plugin...) and sends the ID token it gets. We check the token's signature
 // against the provider's published keys, its issuer, audience and expiry, and hand functions the identity.
-import { FunctionError, type UserIdentity } from "./engine.ts";
+import { type Caller, type Engine, FunctionError, type UserIdentity } from "./engine.ts";
 
 /** One provider the project trusts. audience is the app's client ID at that provider ("applicationID" in Convex). */
 export type AuthProvider = { issuer: string; audience: string };
@@ -90,4 +90,24 @@ export async function verifyToken(token: string, providers: AuthProvider[], get:
 
 	const { iss: _i, aud: _a, exp: _e, nbf: _n, iat: _t, sub, ...rest } = claims;
 	return { ...rest, subject: sub, issuer: provider.issuer, tokenIdentifier: `${provider.issuer}|${sub}` };
+}
+
+/** Built-in sign-in (the platform's AUTH binding): who a ps_ session token belongs to, for this project only. */
+export type SessionAuth = { identify(token: string): Promise<UserIdentity | null> };
+const SESSION = /^ps_[a-f0-9]{64}$/;
+
+/** Providers from code (createProject's auth option) plus those the owner added in the dashboard or over MCP. */
+const providersOf = (engine: Engine, fromCode: AuthProvider[]) => [...fromCode, ...engine.setting<AuthProvider[]>("authProviders", [])];
+
+/** The public caller for a token: anonymous without one, refused (FunctionError) if it doesn't check out. */
+export async function callerFor(token: string | null | undefined, engine: Engine, fromCode: AuthProvider[], session?: SessionAuth): Promise<Caller> {
+	if (!token) return { identity: null };
+	if (session && SESSION.test(token)) {
+		const identity = await session.identify(token);
+		if (!identity) throw new FunctionError("Your sign-in has ended. Please sign in again.");
+		return { identity };
+	}
+	const providers = providersOf(engine, fromCode);
+	if (!providers.length) throw new FunctionError("This project has no sign-in provider set up, so it can't accept sign-in tokens");
+	return { identity: await verifyToken(token, providers) };
 }

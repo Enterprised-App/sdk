@@ -50,7 +50,18 @@ await db.mutation("addTask", { text: "Ship it" });
 
 ## Signed-in users
 
-Your app signs people in with any OpenID Connect provider (Clerk, Auth0, Google, Firebase, Supabase...) and hands
+**Built-in sign-in** (projects hosted on Enterprised, no provider needed): the project emails a one-time code.
+
+```ts
+await db.auth.requestCode("ana@example.com");
+const user = await db.auth.verifyCode("ana@example.com", "123456");   // { id, email }; the session is kept and sent for you
+await db.auth.user();      // the signed-in user, or null
+await db.auth.signOut();
+```
+
+The session token lives in `localStorage` in a browser and in memory elsewhere; pass `new EnterprisedClient(url, { storage: { get, set } })` to keep it somewhere else. In functions, `ctx.auth.getUserIdentity()` returns the user with the same shape as below (`tokenIdentifier`, `subject`, `email`). Projects deployed before this need one more `npx enterprised deploy` to get it. Owners see and disable users under Projects, Users.
+
+Or bring your own: your app signs people in with any OpenID Connect provider (Clerk, Auth0, Google, Firebase, Supabase...) and hands
 the client a way to get the user's ID token. Functions then know who is calling:
 
 ```ts
