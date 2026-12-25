@@ -6,6 +6,9 @@
 //   await db.mutation("addTask", { text: "Ship it" });
 //   const stop = db.subscribe("listTasks", {}, (tasks) => render(tasks));
 //   db.setAuth(() => clerk.session?.getToken({ template: "enterprised" }));   // signed-in users: ctx.auth in functions
+// Or use the built-in sign-in, no provider needed (the project emails a one-time code):
+//   await db.auth.requestCode("ana@example.com");  await db.auth.verifyCode("ana@example.com", "123456");
+//   await db.auth.user();  await db.auth.signOut();
 import type { FunctionDef } from "./engine.ts";
 
 // Internal functions are left out: the server refuses them from outside.
@@ -19,6 +22,14 @@ export type ReturnOf<F, N extends keyof F> = F[N] extends { _returns?: infer R }
 export type ArgsParam<F, N extends keyof F> = {} extends ArgsOf<F, N> ? [args?: ArgsOf<F, N>] : [args: ArgsOf<F, N>];
 
 type Live = { name: string; args: unknown; onUpdate: (v: any) => void; onError?: (e: Error) => void };
+
+/** Where the built-in sign-in keeps its session token: localStorage in a browser, memory elsewhere. Pass your own to change it. */
+export type TokenStorage = { get(): string | null | Promise<string | null>; set(token: string | null): void | Promise<void> };
+export type SignedInUser = { id: string; email: string };
+const KEY = "enterprised.token";
+const browserStorage = (): TokenStorage | undefined => {
+	try { const s = globalThis.localStorage; return s ? { get: () => s.getItem(KEY), set: (t) => (t ? s.setItem(KEY, t) : s.removeItem(KEY)) } : undefined; } catch { return undefined; }
+};
 
 export class EnterprisedClient<F> {
 	private ws?: WebSocket;
@@ -34,8 +45,48 @@ export class EnterprisedClient<F> {
 
 	private url: string;
 
-	constructor(url: string) {
+	constructor(url: string, options: { storage?: TokenStorage } = {}) {
 		this.url = url.replace(/\/$/, "");
+		let memory: string | null = null;
+		this.storage = options.storage ?? browserStorage() ?? { get: () => memory, set: (t) => void (memory = t) };
+	}
+
+	private storage: TokenStorage;
+
+	/** Built-in sign-in: the project emails a one-time code; the session token is kept in `storage` and sent with every request. */
+	readonly auth = {
+		/** Emails a six-digit code to `email`. Works the same for new and known addresses. */
+		requestCode: async (email: string): Promise<void> => { await this.authCall("request", { email }); },
+		/** Signs in with the code from the email and returns the user. A code works once. */
+		verifyCode: async (email: string, code: string): Promise<SignedInUser> => {
+			const r = (await this.authCall("verify", { email, code })) as { token: string; user: SignedInUser };
+			await this.storage.set(r.token);
+			if (this.ws?.readyState === WebSocket.OPEN) void this.sendAuth(this.ws);
+			return r.user;
+		},
+		/** Ends the session here and at the server. */
+		signOut: async (): Promise<void> => {
+			const token = await this.storage.get();
+			await this.storage.set(null);
+			if (this.ws?.readyState === WebSocket.OPEN) void this.sendAuth(this.ws);
+			if (token) await this.authCall("signout", {}, token).catch(() => {}); // already signed out here; the server drops it when it expires anyway
+		},
+		/** The signed-in user, or null (signed out, or the session ended). */
+		user: async (): Promise<SignedInUser | null> => {
+			const token = await this.storage.get();
+			if (!token) return null;
+			const res = await fetch(`${this.url}/auth/me`, { headers: { authorization: `Bearer ${token}` } });
+			if (res.status === 401) { await this.storage.set(null); return null; }
+			if (!res.ok) throw new Error(`The server answered ${res.status}`);
+			return (await res.json()) as SignedInUser;
+		},
+	};
+
+	private async authCall(path: string, body: object, token?: string) {
+		const res = await fetch(`${this.url}/auth/${path}`, { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+		const out = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { error?: string };
+		if (!res.ok || out.error) throw new Error(out.error ?? `The server answered ${res.status}`);
+		return out;
 	}
 
 	/**
@@ -48,7 +99,7 @@ export class EnterprisedClient<F> {
 	}
 
 	private async token() {
-		try { return (await this.getToken?.()) || null; } catch { return null; }
+		try { return (await this.getToken?.()) || (this.getToken ? null : await this.storage.get()) || null; } catch { return null; }
 	}
 
 	/** Sends the current token over the live connection, and plans the next send a minute before it expires. */
@@ -56,7 +107,8 @@ export class EnterprisedClient<F> {
 		clearTimeout(this.refreshTimer);
 		const token = await this.token();
 		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "auth", token }));
-		const exp = token ? Number(JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).exp) : NaN;
+		let exp = NaN; // a provider's token says when it expires; a built-in session token doesn't, the server answers if it has ended
+		try { exp = token?.includes(".") ? Number(JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).exp) : NaN; } catch { /* not a JWT */ }
 		if (Number.isFinite(exp)) this.refreshTimer = setTimeout(() => this.ws === ws && void this.sendAuth(ws), Math.max(5_000, exp * 1000 - Date.now() - 60_000));
 	}
 
@@ -125,7 +177,7 @@ export class EnterprisedClient<F> {
 		this.ws = ws;
 		ws.addEventListener("open", async () => {
 			this.retry = 0;
-			if (this.getToken) await this.sendAuth(ws); // before the subscriptions, so they run as the user
+			if (this.getToken || (await this.storage.get())) await this.sendAuth(ws); // before the subscriptions, so they run as the user
 			if (ws.readyState !== WebSocket.OPEN) return;
 			for (const [id, l] of this.live) ws.send(JSON.stringify({ type: "subscribe", id, name: l.name, args: l.args }));
 		});
