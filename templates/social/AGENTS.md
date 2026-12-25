@@ -31,7 +31,7 @@ The backend is `enterprised/`, the app is `web/`. Read this file, then the one y
 
 ## App (`web/src`)
 
-- `session.ts`: the only file that knows how sign-in works (email code by default). It gives `db`, the typed client. Change sign-in here and nowhere else.
+- `session.ts`: the only file that knows how sign-in works (the built-in email code: `db.auth.requestCode`, `db.auth.verifyCode`, `db.auth.signOut`; the project's address must be the hosted one, `<app>/p/<slug>` or the site's own address). It gives `db`, the typed client. Change sign-in here and nowhere else.
 - `screens.tsx`: Feed, Profile, PostPage (nested replies), Notifications, Saved, Search, SignIn, CreateProfile.
 - `ui.tsx`: PostCard, Avatar, skeleton loading, `run()` (shows a mutation's error to the user).
 - `useQuery(db, "feed", { limit })` is live: it re-renders when data changes. The feed asks for 20 more as the reader scrolls (`useNearEnd`).

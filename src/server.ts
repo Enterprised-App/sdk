@@ -21,7 +21,7 @@
 // and shares one subscription to the project per distinct query (see relay.ts). Writes still go to the one project.
 import { DurableObject } from "cloudflare:workers";
 import { adminHtml } from "./admin.ts";
-import { type AuthProvider, validProviders, verifyToken } from "./auth.ts";
+import { type AuthProvider, callerFor, type SessionAuth, validProviders } from "./auth.ts";
 import type { CronJobs } from "./cron.ts";
 import { Engine, FunctionError, type Caller, type FileStore, type Result, type Schema } from "./engine.ts";
 import type { HttpRouter } from "./http.ts";
@@ -34,7 +34,7 @@ export { cronJobs } from "./cron.ts";
 export { httpRouter } from "./http.ts";
 export { v, type Id, type Infer } from "./values.ts";
 
-export type ProjectEnv = { PROJECT: DurableObjectNamespace; RELAY?: DurableObjectNamespace; RELAYS?: string; ADMIN_KEY?: string; ASSETS?: Fetcher; FILES?: R2Bucket; FILES_PREFIX?: string; INTEGRATIONS?: { call(provider: string, path: string, init: object): Promise<Response> }; PUBLIC_URL?: string };
+export type ProjectEnv = { PROJECT: DurableObjectNamespace; RELAY?: DurableObjectNamespace; RELAYS?: string; ADMIN_KEY?: string; ASSETS?: Fetcher; FILES?: R2Bucket; FILES_PREFIX?: string; INTEGRATIONS?: { call(provider: string, path: string, init: object): Promise<Response> }; PUBLIC_URL?: string; AUTH?: SessionAuth };
 
 const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type, authorization" };
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -61,16 +61,6 @@ const name = (b: Record<string, unknown>) => {
 	return b.name;
 };
 
-/** Providers from code (createProject's auth option) plus those the owner added in the dashboard or over MCP. */
-const providersOf = (engine: Engine, fromCode: AuthProvider[]) => [...fromCode, ...engine.setting<AuthProvider[]>("authProviders", [])];
-
-/** The public caller for a token: anonymous without one, refused (FunctionError) if it doesn't check out. */
-async function callerFor(token: string | null | undefined, engine: Engine, fromCode: AuthProvider[]): Promise<Caller> {
-	if (!token) return { identity: null };
-	const providers = providersOf(engine, fromCode);
-	if (!providers.length) throw new FunctionError("This project has no sign-in provider set up, so it can't accept sign-in tokens");
-	return { identity: await verifyToken(token, providers) };
-}
 const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
 
 /** Same-length comparison that does not stop at the first different character. */
@@ -260,12 +250,12 @@ export function createProject({ schema, functions, name: objectName = "main", au
 			const id = String(m.id ?? ""), key = String(m.key ?? "");
 			if (m.type === "auth") {
 				try {
-					const caller = await callerFor(token, this.engine, fromCode);
+					const caller = await callerFor(token, this.engine, fromCode, this.env.AUTH);
 					send(ws, { type: "authed", id, ok: true, identity: caller.identity?.tokenIdentifier ?? "" });
 				} catch (e) { send(ws, { type: "authed", id, ok: false, error: (e as Error).message }); }
 			} else if (m.type === "sub" && typeof m.name === "string") {
 				let identity: Caller["identity"];
-				try { identity = (await callerFor(token, this.engine, fromCode)).identity; } catch (e) { send(ws, { type: "result", key, error: (e as Error).message }); return; }
+				try { identity = (await callerFor(token, this.engine, fromCode, this.env.AUTH)).identity; } catch (e) { send(ws, { type: "result", key, error: (e as Error).message }); return; }
 				this.relaySub(ws, st, key, m.name, m.args, identity);
 				this.saveRelay(st);
 			} else if (m.type === "unsub") {
@@ -274,7 +264,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 				this.saveRelay(st);
 			} else if (m.type === "call" && typeof m.name === "string" && (m.kind === "query" || m.kind === "mutation" || m.kind === "action")) {
 				let caller: Caller;
-				try { caller = await callerFor(token, this.engine, fromCode); } catch (e) { send(ws, { type: "done", id, error: (e as Error).message, seq: this.engine.seq }); return; }
+				try { caller = await callerFor(token, this.engine, fromCode, this.env.AUTH); } catch (e) { send(ws, { type: "done", id, error: (e as Error).message, seq: this.engine.seq }); return; }
 				try {
 					send(ws, { type: "done", id, value: await this.engine[m.kind](m.name, m.args, caller), seq: this.engine.seq });
 				} catch (e) {
@@ -305,7 +295,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 			const id = String(m.id ?? "");
 			if (m.type === "auth") {
 				try {
-					st.caller = await callerFor(m.token, this.engine, fromCode);
+					st.caller = await callerFor(m.token, this.engine, fromCode, this.env.AUTH);
 					send(ws, { type: "auth", ok: true });
 				} catch (e) {
 					st.caller = { identity: null };
@@ -384,7 +374,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 			const route = url.pathname.startsWith("/api/") ? undefined : http?.lookup(url.pathname, req.method);
 			if (route) {
 				let caller: Caller;
-				try { caller = await callerFor(bearer(req), this.engine, fromCode); } catch (e) { return json({ error: (e as Error).message }, 401); }
+				try { caller = await callerFor(bearer(req), this.engine, fromCode, this.env.AUTH); } catch (e) { return json({ error: (e as Error).message }, 401); }
 				try { return await this.engine.http(url.pathname, route.handler, req, caller); } catch (e) { return failure(e); }
 			}
 			if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -396,7 +386,7 @@ export function createProject({ schema, functions, name: objectName = "main", au
 				}
 				const b = await body(req);
 				let caller: Caller;
-				try { caller = await callerFor(bearer(req), this.engine, fromCode); } catch (e) { return json({ error: (e as Error).message }, 401, cors); }
+				try { caller = await callerFor(bearer(req), this.engine, fromCode, this.env.AUTH); } catch (e) { return json({ error: (e as Error).message }, 401, cors); }
 				if (url.pathname === "/api/query") return json({ value: await this.engine.query(name(b), b.args, caller) }, 200, cors);
 				// seq: the commit the caller has now seen; it sends it back as `after` so a relay never answers from before it.
 				if (url.pathname === "/api/mutation") return json({ value: await this.engine.mutation(name(b), b.args, caller), seq: this.engine.seq }, 200, cors);
