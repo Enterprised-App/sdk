@@ -43,7 +43,7 @@ test("a stored account token in the config file counts as logged in", () => {
 	p.run("init");
 	const dir = join(p.cwd, "cfg");
 	spawnSync("mkdir", ["-p", dir]);
-	writeFileSync(join(dir, "config.json"), JSON.stringify({ account: "secret-token" }));
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ account: { token: "secret-token", server: "http://127.0.0.1:9" } }));
 	const r = p.run("doctor", "--json");
 	const token = r.json().checks.find((c: { name: string }) => c.name === "token");
 	assert.equal(token.status, "ok");

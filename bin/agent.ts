@@ -1,9 +1,7 @@
 // Shared by the CLI for agents (Claude Code, Codex) and CI: --json output, stable exit codes, no prompts.
 // Same conventions as the store CLI (enterprised-app/packages/cli): exit 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in.
 // With --json an error is one stdout line: {"ok":false,"error":"...","code":<exit code>,"reason":"snake_case","fix":"..."}.
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { accountToken } from "./login.ts";
 
 export const EXIT = { ok: 0, error: 1, usage: 2, conflict: 3, auth: 4 } as const;
 const FLAGS = ["--json", "--yes", "--force"];
@@ -26,18 +24,8 @@ export function out(data: Record<string, unknown>, text: string) {
 
 export const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app").replace(/\/$/, "");
 
-/** ENTERPRISED_TOKEN, else the `account` key of the store CLI's config file (written by `enterprised login`). Never printed. */
-export function getToken(): string | undefined {
-	if (process.env.ENTERPRISED_TOKEN) return process.env.ENTERPRISED_TOKEN;
-	const file = join(process.env.ENTERPRISED_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "enterprised"), "config.json");
-	if (!existsSync(file)) return undefined;
-	try {
-		const c = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-		const a = c.account;
-		const t = typeof a === "string" ? a : (a as Record<string, unknown> | undefined)?.token ?? (a as Record<string, unknown> | undefined)?.key;
-		return typeof t === "string" && t ? t : undefined;
-	} catch { return undefined; }
-}
+/** ENTERPRISED_TOKEN, else the account token `enterprised login` stored (see login.ts). Never printed. */
+export const getToken = (): string | undefined => accountToken(APP) ?? undefined;
 
 export const NOT_LOGGED_IN = ["not_logged_in", "No token found.", "run `npx enterprised login`, or set ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent)"] as const;
 

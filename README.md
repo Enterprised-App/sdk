@@ -46,7 +46,7 @@ await db.mutation("addTask", { text: "Ship it" });
 
 `npx enterprised init` also writes `AGENTS.md` and `CLAUDE.md` (never over existing files; `--force` to replace). The loop: `npx enterprised dev --json` (one line with the local URL when ready), `npx enterprised test-call <function> '<json args>'` to try a function locally, `npx enterprised doctor` to check the project and your token, then `npx enterprised deploy <name>` (refused while `schema.ts` or `functions.ts` have type errors; `--force` skips that).
 
-`--json` on `init`, `create`, `deploy` and `doctor` prints one JSON object on stdout; errors are `{"ok":false,"error","code","reason","fix"}`. Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. The CLI never prompts. The token comes from `ENTERPRISED_TOKEN`, or the `account` entry in `~/.config/enterprised/config.json` once `enterprised login` exists.
+`--json` on `init`, `create`, `deploy` and `doctor` prints one JSON object on stdout; errors are `{"ok":false,"error","code","reason","fix"}`. Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. The CLI never prompts. The token comes from `ENTERPRISED_TOKEN`, or the `account` entry (written by `enterprised login`) in `~/.config/enterprised/config.json` once `enterprised login` exists.
 
 ## Signed-in users
 

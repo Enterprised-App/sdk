@@ -10,6 +10,7 @@
 //   enterprised test-call <fn> '<json>'   call a function on the running dev server
 // --json prints one JSON line; errors are {"ok":false,"error","code","reason","fix"}. Same conventions as the store CLI.
 // Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. Never prompts.
+//   enterprised login | whoami | logout   sign in in the browser (--no-browser, --read, --json), see who you are, sign out
 // Needs a token (ENTERPRISED_TOKEN, or the account one that enterprised login stores in ~/.config/enterprised/config.json) for create and deploy.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -18,6 +19,7 @@ import { randomBytes } from "node:crypto";
 import { AGENT_DOC, APP, EXIT, FORCE, NOT_LOGGED_IN, argv, fail, getToken, out } from "./agent.ts";
 import { DIR, runDoctor, typecheck } from "./doctor.ts";
 import { dev, testCall } from "./dev.ts";
+import { runAuth } from "./login.ts";
 
 const [, , cmd, arg, ...rest] = argv;
 const flag = (name: string) => rest.indexOf(name) >= 0 ? rest[rest.indexOf(name) + 1] ?? "" : undefined;
@@ -79,7 +81,9 @@ export default worker;
 `,
 };
 
-if (cmd === "init") {
+if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
+	process.exit(await runAuth(cmd, process.argv.slice(3)));
+} else if (cmd === "init") {
 	// Never overwrite: existing files are skipped unless --force.
 	const written: string[] = [], skipped: string[] = [];
 	const put = (path: string, content: string, always = false) => {
