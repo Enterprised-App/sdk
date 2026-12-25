@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // enterprised: the developer CLI.
 //   enterprised init                 add an enterprised/ folder (schema, functions, worker) to this app
+//     --template social              a working social app instead: profiles, posts, follows, likes, comments, notifications, photos, and a web app
 //   enterprised dev                  run it locally (wrangler dev), admin panel at http://localhost:8787/admin
 //   enterprised create <name>        create a project on Enterprised and print its URLs
 //   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
@@ -11,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { initTemplate } from "./templates.ts";
 
 const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app").replace(/\/$/, "");
 const DIR = "enterprised";
@@ -77,7 +79,12 @@ export default worker;
 `,
 };
 
-if (cmd === "init") {
+const tpl = process.argv.indexOf("--template");
+const template = tpl > 0 ? process.argv[tpl + 1] ?? "" : "basic";
+if (cmd === "init" && template !== "basic") {
+	if (existsSync(DIR)) die(`${DIR}/ already exists`);
+	try { console.log(initTemplate(template).join("\n")); } catch (e) { die((e as Error).message); }
+} else if (cmd === "init") {
 	if (existsSync(DIR)) die(`${DIR}/ already exists`);
 	mkdirSync(DIR);
 	for (const [name, content] of Object.entries(files)) writeFileSync(join(DIR, name), content);
