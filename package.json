@@ -68,6 +68,7 @@
 	"files": [
 		"dist/src",
 		"dist/bin",
+		"templates",
 		"README.md",
 		"LICENSE"
 	],

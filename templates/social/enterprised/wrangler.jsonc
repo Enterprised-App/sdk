@@ -1,0 +1,10 @@
+// For `enterprised dev` and bundling. On Enterprised the same bindings are set for you.
+{
+	"name": "my-social-app",
+	"main": "worker.ts",
+	"compatibility_date": "2026-12-01",
+	"durable_objects": { "bindings": [{ "name": "PROJECT", "class_name": "Project" }, { "name": "RELAY", "class_name": "Relay" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Project"] }, { "tag": "v2", "new_sqlite_classes": ["Relay"] }],
+	// Photos (avatars and post pictures) are stored in R2; `enterprised dev` uses a local one.
+	"r2_buckets": [{ "binding": "FILES", "bucket_name": "my-social-app-files" }]
+}

@@ -10,7 +10,8 @@
 		"allowImportingTsExtensions": true,
 		"verbatimModuleSyntax": true,
 		"skipLibCheck": true,
-		"jsx": "react-jsx"
+		"jsx": "react-jsx",
+		"paths": { "enterprised-sdk": ["./src/index.ts"], "enterprised-sdk/server": ["./src/server.ts"] }
 	},
-	"include": ["src", "test", "example", "runtime", "bin"]
+	"include": ["src", "test", "example", "runtime", "bin", "templates/social/enterprised"]
 }
