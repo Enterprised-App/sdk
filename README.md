@@ -48,6 +48,15 @@ await db.mutation("addTask", { text: "Ship it" });
 
 `--json` on `init`, `create`, `deploy` and `doctor` prints one JSON object on stdout; errors are `{"ok":false,"error","code","reason","fix"}`. Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. The CLI never prompts. The token comes from `ENTERPRISED_TOKEN`, or the `account` entry (written by `enterprised login`) in `~/.config/enterprised/config.json` once `enterprised login` exists.
 
+## Deploy a static site (Astro and others)
+
+```sh
+npm run build                    # Astro writes to dist/
+npx enterprised deploy           # finds dist/, signs you in the first time, publishes
+```
+
+No backend folder and no project to create first: the site is named after your `package.json` (`--name` to choose), and the same command again replaces its files. `--site <folder>` publishes another folder; `--json` prints one JSON line. Pages, a `404.html` and clean URLs work as Astro builds them. Only the built static files are published, so on-demand rendering (an adapter or `output: "server"`) is not supported yet.
+
 ## Chat with Enterprised AI
 
 ```sh
