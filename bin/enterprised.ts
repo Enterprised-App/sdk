@@ -7,6 +7,7 @@
 //   enterprised deploy <project>     bundle enterprised/ and run it on Enterprised's compute
 //     --site <folder>                 also publish a built frontend (dist, build…) at the project's site address
 //     --spa                           a single-page app: unknown paths get index.html
+//   enterprised deploy               a static site (an Astro build, say) in one command: finds dist/, signs you in, publishes. --site <folder>, --name <name>
 //   enterprised doctor               check the project and your token, with a fix for each problem
 //   enterprised chat                 talk to Enterprised AI about a store (bare `enterprised` in a terminal too); chat "<message>" --store <slug> [--build] [--json] asks once
 //                                    Build mode edits the store and shows each change as a diff. Needs `enterprised login`
@@ -24,6 +25,7 @@ import { DIR, runDoctor, typecheck } from "./doctor.ts";
 import { dev, testCall } from "./dev.ts";
 import { runAuth } from "./login.ts";
 import { runChat } from "./chat.ts";
+import { deployStatic } from "./site.ts";
 import { initTemplate } from "./templates.ts";
 
 const [, , cmd, arg, ...rest] = argv;
@@ -118,6 +120,8 @@ if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
 	if (!arg) die("give the project a name: enterprised create my-app", "usage", "", EXIT.usage);
 	const p = await call("", { name: arg });
 	out({ project: p.slug, apiUrl: p.apiUrl, dashboardUrl: p.dashboardUrl }, `Created ${p.slug}\n  API:       ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}\nDeploy your functions with: npx enterprised deploy ${p.slug}`);
+} else if (cmd === "deploy" && (!arg || arg.startsWith("--")) && !existsSync(join(DIR, "wrangler.jsonc"))) {
+	await deployStatic(process.argv.slice(3)); // a static site, like an Astro build: no project, no backend folder
 } else if (cmd === "deploy") {
 	if (!arg) die("say which project: enterprised deploy <project>", "usage", "", EXIT.usage);
 	if (!existsSync(join(DIR, "wrangler.jsonc"))) die(`no ${DIR}/ folder here`, "no_project", "run `npx enterprised init` first");
@@ -142,6 +146,6 @@ if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
 } else if (!cmd && process.stdin.isTTY && process.stdout.isTTY && !process.env.CI) {
 	await runChat([]); // a bare `enterprised` in a terminal opens the chat
 } else {
-	if (cmd) fail("usage", `unknown command "${cmd}"`, "enterprised <init | chat | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]", EXIT.usage);
-	console.log("Usage: enterprised <init | chat | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]");
+	if (cmd) fail("usage", `unknown command "${cmd}"`, "enterprised <init | chat | dev | doctor | deploy [--site <folder>] [--name <name>] | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]", EXIT.usage);
+	console.log("Usage: enterprised <init | chat | dev | doctor | deploy [--site <folder>] [--name <name>] | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]");
 }
