@@ -48,6 +48,17 @@ await db.mutation("addTask", { text: "Ship it" });
 
 `--json` on `init`, `create`, `deploy` and `doctor` prints one JSON object on stdout; errors are `{"ok":false,"error","code","reason","fix"}`. Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. The CLI never prompts. The token comes from `ENTERPRISED_TOKEN`, or the `account` entry (written by `enterprised login`) in `~/.config/enterprised/config.json` once `enterprised login` exists.
 
+## Chat with Enterprised AI
+
+```sh
+npx enterprised login            # once, in the browser
+npx enterprised                  # opens the chat (or: npx enterprised chat --store <slug>)
+```
+
+Ask questions about a store, then type `/build` to let it change the store's files. Each change is shown as a diff, and goes live when you publish. It runs on Enterprised's own models, so you need no Claude or Codex account; usage counts against your plan's AI chat allowance, and the Free plan has none.
+
+For agents and scripts, ask once and read the events: `npx enterprised chat "what colour is the header?" --store my-store --json` prints one JSON line per event (`text`, `tool_input`, `changed` with `before` and `after`, `error`, `done`). `--build` lets it edit. Exit codes are the same as the rest of the CLI.
+
 ## Signed-in users
 
 **Built-in sign-in** (projects hosted on Enterprised, no provider needed): the project emails a one-time code.

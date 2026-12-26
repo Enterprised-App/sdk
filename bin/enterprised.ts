@@ -8,6 +8,8 @@
 //     --site <folder>                 also publish a built frontend (dist, build…) at the project's site address
 //     --spa                           a single-page app: unknown paths get index.html
 //   enterprised doctor               check the project and your token, with a fix for each problem
+//   enterprised chat                 talk to Enterprised AI about a store (bare `enterprised` in a terminal too); chat "<message>" --store <slug> [--build] [--json] asks once
+//                                    Build mode edits the store and shows each change as a diff. Needs `enterprised login`
 //   enterprised test-call <fn> '<json>'   call a function on the running dev server
 // --json prints one JSON line; errors are {"ok":false,"error","code","reason","fix"}. Same conventions as the store CLI.
 // Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. Never prompts.
@@ -21,6 +23,7 @@ import { AGENT_DOC, APP, EXIT, FORCE, NOT_LOGGED_IN, argv, fail, getToken, out }
 import { DIR, runDoctor, typecheck } from "./doctor.ts";
 import { dev, testCall } from "./dev.ts";
 import { runAuth } from "./login.ts";
+import { runChat } from "./chat.ts";
 import { initTemplate } from "./templates.ts";
 
 const [, , cmd, arg, ...rest] = argv;
@@ -109,6 +112,8 @@ if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
 	await testCall(arg, rest[0], rest);
 } else if (cmd === "doctor") {
 	await runDoctor();
+} else if (cmd === "chat") {
+	await runChat(process.argv.slice(3));
 } else if (cmd === "create") {
 	if (!arg) die("give the project a name: enterprised create my-app", "usage", "", EXIT.usage);
 	const p = await call("", { name: arg });
@@ -134,7 +139,9 @@ if (cmd === "login" || cmd === "whoami" || cmd === "logout") {
 	}
 	const p = await call(`/${encodeURIComponent(arg)}/deploy`, { main, modules, ...(site ? { site } : {}) });
 	out({ project: arg, apiUrl: p.apiUrl, dashboardUrl: p.dashboardUrl, siteUrl: p.siteUrl, siteFiles: site?.files.length ?? 0 }, `Deployed ${arg}${site ? ` with ${site.files.length} site files` : ""}\n  Live URL:  ${p.apiUrl}\n  Dashboard: ${p.dashboardUrl}${p.siteUrl ? `\n  Site:      ${p.siteUrl}` : ""}`);
+} else if (!cmd && process.stdin.isTTY && process.stdout.isTTY && !process.env.CI) {
+	await runChat([]); // a bare `enterprised` in a terminal opens the chat
 } else {
-	if (cmd) fail("usage", `unknown command "${cmd}"`, "enterprised <init | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]", EXIT.usage);
-	console.log("Usage: enterprised <init | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]");
+	if (cmd) fail("usage", `unknown command "${cmd}"`, "enterprised <init | chat | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]", EXIT.usage);
+	console.log("Usage: enterprised <init | chat | dev | doctor | test-call <fn> '<json>' | create <name> | deploy <project> [--site <folder>] [--spa]> [--json]");
 }
