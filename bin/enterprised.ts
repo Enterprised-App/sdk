@@ -40,7 +40,7 @@ async function call(path: string, body: unknown) {
 	if (!token) fail(NOT_LOGGED_IN[0], NOT_LOGGED_IN[1], NOT_LOGGED_IN[2], EXIT.auth);
 	const res = await fetch(`${APP}/api/projects${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body) }).catch((e) => fail("network", `Could not reach ${APP}: ${(e as Error).cause ?? (e as Error).message}`, "check your network, or ENTERPRISED_URL"));
 	const data = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as Record<string, unknown>;
-	if (res.status === 401) fail("not_logged_in", String(data.error ?? "The token was rejected"), "run `npx enterprised login` again, or create a new token at https://app.enterprised.app/agent", EXIT.auth);
+	if (res.status === 401) fail("not_logged_in", String(data.error ?? "The token was rejected"), "run `npx enterprised login --start` (give the user the link it prints at once, then run `login --wait`), or create a new token at https://app.enterprised.app/agent", EXIT.auth);
 	if (!res.ok) fail("api_error", String(data.error ?? res.status));
 	return data;
 }

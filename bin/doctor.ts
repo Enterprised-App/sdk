@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { APP, EXIT, JSON_MODE, getToken } from "./agent.ts";
+import { APP, EXIT, JSON_MODE, NOT_LOGGED_IN, getToken } from "./agent.ts";
 
 export const DIR = "enterprised";
 export type Check = { name: string; status: "ok" | "warn" | "fail"; message: string; fix?: string };
@@ -21,12 +21,12 @@ export function typecheck(): Check {
 
 async function tokenChecks(): Promise<Check[]> {
 	const token = getToken();
-	if (!token) return [{ name: "token", status: "fail", message: "no token (ENTERPRISED_TOKEN or the one `enterprised login` stores)", fix: "run `npx enterprised login`, or set ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent)" }];
+	if (!token) return [{ name: "token", status: "fail", message: "no token (ENTERPRISED_TOKEN or the one `enterprised login` stores)", fix: NOT_LOGGED_IN[2] }];
 	const checks: Check[] = [{ name: "token", status: "ok", message: "a token is present" }];
 	try {
 		const res = await fetch(`${APP}/api/whoami`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) });
 		if (res.ok) checks.push({ name: "token-valid", status: "ok", message: `${APP} accepted the token` });
-		else if (res.status === 401 || res.status === 403) checks.push({ name: "token-valid", status: "fail", message: `${APP} rejected the token (${res.status})`, fix: "run `npx enterprised login` again, or create a new token at https://app.enterprised.app/agent" });
+		else if (res.status === 401 || res.status === 403) checks.push({ name: "token-valid", status: "fail", message: `${APP} rejected the token (${res.status})`, fix: "run `npx enterprised login --start` (give the user the link it prints at once, then run `login --wait`), or create a new token at https://app.enterprised.app/agent" });
 		else checks.push({ name: "token-valid", status: "warn", message: `couldn't check the token: ${APP}/api/whoami answered ${res.status}` });
 	} catch (e) {
 		checks.push({ name: "token-valid", status: "warn", message: `couldn't reach ${APP}: ${(e as Error).message}`, fix: "check your network, or set ENTERPRISED_URL" });

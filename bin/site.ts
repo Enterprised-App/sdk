@@ -60,7 +60,7 @@ export async function deployStatic(args: string[]) {
 	const res = await fetch(`${APP}/api/sites`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ name, files, spa: values.spa === true }) })
 		.catch((e) => fail("network", `could not reach ${APP}: ${e.message}`));
 	const data = (await res.json().catch(() => ({ error: `The server answered ${res.status}` }))) as { error?: string; slug?: string; siteUrl?: string | null; note?: string; created?: boolean };
-	if (res.status === 401) fail("not_logged_in", String(data.error ?? "The token was rejected"), "run `npx enterprised login` again", EXIT.auth);
+	if (res.status === 401) fail("not_logged_in", String(data.error ?? "The token was rejected"), "run `npx enterprised login --start` (give the user the link it prints at once, then run `login --wait`), or create a new token at https://app.enterprised.app/agent", EXIT.auth);
 	if (res.status === 409) fail("name_taken", String(data.error), "pick another name: enterprised deploy --name <name>", EXIT.conflict);
 	if (!res.ok) fail("api_error", String(data.error ?? res.status));
 	out({ site: data.slug, siteUrl: data.siteUrl ?? null, files: files.length, created: !!data.created, ...(data.note ? { note: data.note } : {}) },
