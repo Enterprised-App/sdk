@@ -27,7 +27,7 @@ export const APP = (process.env.ENTERPRISED_URL ?? "https://app.enterprised.app"
 /** ENTERPRISED_TOKEN, else the account token `enterprised login` stored (see login.ts). Never printed. */
 export const getToken = (): string | undefined => accountToken(APP) ?? undefined;
 
-export const NOT_LOGGED_IN = ["not_logged_in", "No token found.", "run `npx enterprised login`, or set ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent)"] as const;
+export const NOT_LOGGED_IN = ["not_logged_in", "No token found.", "run `npx enterprised login --start`, give the user the link it prints in your reply at once, then run `npx enterprised login --wait`. Or set ENTERPRISED_TOKEN (create one at https://app.enterprised.app/agent)"] as const;
 
 /** Written as AGENTS.md and CLAUDE.md by `enterprised init`. */
 export const AGENT_DOC = `# Working on this project (for coding agents)
@@ -56,7 +56,7 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 conflict, 4 not logged in. The CLI never p
 
 ## The token
 
-\`create\` and \`deploy\` need a token: \`npx enterprised login\`, or the \`ENTERPRISED_TOKEN\` environment variable. Never print it, put it in a file in the repo, or commit it. Keep \`enterprised/.dev.vars\` and \`.enterprised/\` out of git too.
+\`create\` and \`deploy\` need a token. If you are not signed in, run \`npx enterprised login --start\` and **put the link it prints in your reply to the user straight away**: they must open it and approve before anything can continue. Then run \`npx enterprised login --wait\`. Never run plain \`login\` as an agent: it waits up to 15 minutes and you see no output until it ends. Or use the \`ENTERPRISED_TOKEN\` environment variable. Never print it, put it in a file in the repo, or commit it. Keep \`enterprised/.dev.vars\` and \`.enterprised/\` out of git too.
 
 ## The dashboard
 

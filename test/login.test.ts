@@ -75,3 +75,25 @@ test("login: cancelled, expired and bad flags", async () => {
 		assert.throws(() => readFileSync(join(dir, "config.json")), "nothing stored after a cancel");
 	} finally { close(); }
 });
+
+test("login --start prints the link and returns at once; --wait finishes it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ent-"));
+	Object.assign(process.env, { ENTERPRISED_CONFIG_DIR: dir, ENTERPRISED_POLL_MS: "5" });
+	delete process.env.ENTERPRISED_TOKEN; delete process.env.ENTERPRISED_URL;
+	const { url, close } = await app(["authorization_pending", "ok"]);
+	try {
+		assert.equal((await run("login", ["--server", url, "--wait"])).code, 1, "--wait with nothing started");
+		const s = await run("login", ["--server", url, "--start", "--json"]);
+		const o = JSON.parse(s.out);
+		assert.equal(s.code, 0);
+		assert.deepEqual([o.ok, o.pending, o.url, o.code], [true, true, "http://x/cli/authorize?code=ABCD-2345", "ABCD-2345"]);
+		assert.equal(accountToken(url), null, "not signed in until it is approved");
+		const w = await run("login", ["--server", url, "--wait", "--json"]);
+		assert.equal(w.code, 0);
+		assert.equal(JSON.parse(w.out).email, "me@x.in");
+		assert.equal(accountToken(url), TOKEN);
+		assert.equal(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).pending, undefined, "the waiting login is cleared");
+		const text = (await run("login", ["--server", url, "--start"])).out;
+		assert.match(text, /Send this to the user right now/);
+	} finally { close(); }
+});

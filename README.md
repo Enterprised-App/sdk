@@ -48,6 +48,17 @@ await db.mutation("addTask", { text: "Ship it" });
 
 `--json` on `init`, `create`, `deploy` and `doctor` prints one JSON object on stdout; errors are `{"ok":false,"error","code","reason","fix"}`. Exit codes: 0 done, 1 failed, 2 usage, 3 conflict, 4 not signed in. The CLI never prompts. The token comes from `ENTERPRISED_TOKEN`, or the `account` entry (written by `enterprised login`) in `~/.config/enterprised/config.json` once `enterprised login` exists.
 
+## Signing in from a coding agent
+
+`enterprised login` waits up to 15 minutes for you to approve in the browser, and an agent only sees a command's output when it ends. So agents use two steps:
+
+```sh
+enterprised login --start   # prints the link and code, then returns at once: show them to the user
+enterprised login --wait    # waits for the approval, then signs in
+```
+
+`--json` works on both. The `AGENTS.md` that `enterprised init` writes, and the "not signed in" error, say this too.
+
 ## Deploy a static site (Astro and others)
 
 ```sh
